@@ -1,4 +1,4 @@
-use crate::provider::ProviderId;
+use crate::provider::base::ProviderId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DependencyEdge {

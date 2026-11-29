@@ -1,3 +1,5 @@
+use alloc::collections::BTreeSet;
+
 use crate::{container::provider_container::ProviderContainer, provider::base::ProviderId};
 
 pub(crate) struct BuildFrame<'a> {
@@ -32,10 +34,23 @@ impl<'a> BuildFrame<'a> {
 pub(crate) struct BuildContext<'a> {
     pub(crate) container: &'a mut ProviderContainer,
     pub(crate) frame: &'a BuildFrame<'a>,
+    dependencies: BTreeSet<ProviderId>,
 }
 
 impl<'a> BuildContext<'a> {
     pub(crate) fn new(container: &'a mut ProviderContainer, frame: &'a BuildFrame<'a>) -> Self {
-        Self { container, frame }
+        Self {
+            container,
+            frame,
+            dependencies: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn add_dependency(&mut self, id: ProviderId) {
+        self.dependencies.insert(id);
+    }
+
+    pub(crate) fn into_dependencies(self) -> BTreeSet<ProviderId> {
+        self.dependencies
     }
 }

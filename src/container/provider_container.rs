@@ -1,6 +1,9 @@
+use alloc::collections::BTreeSet;
+
 use crate::{
     container::pointer_manager::ProviderPointerManager,
-    element::element::UpdateKind,
+    dependency::DependencyGraph,
+    element::element::{ElementStatus, UpdateKind},
     provider::{
         base::{ProviderBase, ProviderId},
         functional::Provider,
@@ -8,6 +11,10 @@ use crate::{
     reference::{
         build_context::{BuildContext, BuildFrame},
         provider_ref::Ref,
+    },
+    schedular::{
+        schedular::Scheduler,
+        task::{FlushReport, RefreshFailure},
     },
     subscription::{Subscription, subscription_store::SubscriptionStore},
 };
@@ -22,6 +29,9 @@ pub enum ContainerError {
 pub struct ProviderContainer {
     pointer_manager: ProviderPointerManager,
     subscription_store: SubscriptionStore,
+    dependency_graph: DependencyGraph,
+    maybe_dirty: BTreeSet<ProviderId>,
+    scheduler: Scheduler,
 }
 
 impl ProviderContainer {
@@ -29,6 +39,9 @@ impl ProviderContainer {
         Self {
             pointer_manager: ProviderPointerManager::new(),
             subscription_store: SubscriptionStore::new(),
+            dependency_graph: DependencyGraph::new(),
+            maybe_dirty: BTreeSet::new(),
+            scheduler: Scheduler::new(),
         }
     }
 
@@ -36,15 +49,7 @@ impl ProviderContainer {
         &mut self,
         provider: &'static Provider<T>,
     ) -> Result<&T, ContainerError> {
-        let pointer = self.pointer_manager.upsert(provider);
-
-        let element = pointer
-            .typed_mut::<T>()
-            .ok_or(ContainerError::TypeMismatch)?;
-
-        let _ = element.prepare_build();
-
-        element.read_cached().ok_or(ContainerError::MissingState)
+        self.read_ref_with_parent(provider, None)
     }
 
     pub(crate) fn read_with_parent<T: Clone + PartialEq + 'static>(
@@ -78,58 +83,69 @@ impl ProviderContainer {
         provider: &'static Provider<T>,
         parent: Option<&BuildFrame<'_>>,
     ) -> Result<(), ContainerError> {
-        let id = provider.id();
+        // Elementが存在しなければ登録する
+        self.pointer_manager.upsert(provider);
 
+        // ここから先はProviderIdのみで処理する
+        self.ensure_by_id(provider.id(), parent)
+    }
+
+    fn status_by_id(&self, id: ProviderId) -> Result<ElementStatus, ContainerError> {
+        self.pointer_manager
+            .get(id)
+            .map(|pointer| pointer.status())
+            .ok_or(ContainerError::MissingState)
+    }
+
+    fn ensure_by_id(
+        &mut self,
+        id: ProviderId,
+        parent: Option<&BuildFrame<'_>>,
+    ) -> Result<(), ContainerError> {
+        // ① 循環参照を検出
         if let Some(parent) = parent {
             if parent.contains(id) {
                 return Err(ContainerError::CircularDependency(id));
             }
         }
 
-        // ① Prepare
-        let build_provider = {
-            let pointer = self.pointer_manager.upsert(provider);
+        let frame = BuildFrame::new(id, parent);
 
-            let element = pointer.typed::<T>().ok_or(ContainerError::TypeMismatch)?;
+        // ② 依存先が変化した可能性を確認
+        if self.status_by_id(id)? == ElementStatus::Clean && self.maybe_dirty.contains(&id) {
+            let dependencies = self.dependency_graph.dependencies_of(id);
 
-            element.prepare_build()
-        };
+            // 全ての依存先を最新化する
+            for dependency in dependencies {
+                self.ensure_by_id(dependency, Some(&frame))?;
 
-        // Cleanの場合は何もしない
-        let Some(build_provider) = build_provider else {
-            return Ok(());
-        };
-
-        // ② Build
-        let next = {
-            let frame = BuildFrame::new(id, parent);
-
-            let context = BuildContext::new(self, &frame);
-
-            let mut ref_ = Ref::new(context);
-
-            build_provider.create(&mut ref_)?
-        };
-
-        // ③ Commit
-        let pointer = self
-            .pointer_manager
-            .get_mut(id)
-            .ok_or(ContainerError::MissingState)?;
-
-        let element = pointer
-            .typed_mut::<T>()
-            .ok_or(ContainerError::TypeMismatch)?;
-
-        let update = element.set_value(next);
-
-        if update.kind == UpdateKind::Changed {
-            let next_ref = element.read_cached().ok_or(ContainerError::MissingState)?;
-            self.subscription_store
-                .notify(id, update.previous.as_ref(), next_ref)?;
+                // 自身がDirtyになった場合は、
+                // 以降の古い依存先を確認する必要はない
+                if self.status_by_id(id)? != ElementStatus::Clean {
+                    break;
+                }
+            }
         }
 
-        Ok(())
+        // ③ 自身の再計算が必要か確認
+        if self.status_by_id(id)? == ElementStatus::Clean {
+            self.maybe_dirty.remove(&id);
+
+            return Ok(());
+        }
+
+        // ④ 型消去された再計算関数を取得
+        let rebuild = {
+            let pointer = self
+                .pointer_manager
+                .get(id)
+                .ok_or(ContainerError::MissingState)?;
+
+            pointer.rebuild_fn()
+        };
+
+        // ⑤ Elementへの借用を終了して再計算
+        rebuild(self, id, &frame)
     }
 
     pub fn read<T: Clone + PartialEq + 'static>(
@@ -140,14 +156,119 @@ impl ProviderContainer {
     }
 
     pub fn invalidate<P: ProviderBase>(&mut self, provider: &'static P) -> bool {
-        match self.pointer_manager.get_mut(provider.id()) {
-            Some(pointer) => {
+        self.invalidate_by_id(provider.id())
+    }
+
+    fn invalidate_by_id(&mut self, id: ProviderId) -> bool {
+        let Some(pointer) = self.pointer_manager.get_mut(id) else {
+            return false;
+        };
+        // 自身は確実に再計算が必要
+        pointer.invalidate();
+        self.schedule_if_listened(id);
+        self.mark_descendants_pending(id);
+        true
+    }
+
+    fn mark_dependents_changed(&mut self, id: ProviderId) {
+        let dependents = self.dependency_graph.dependents_of(id);
+
+        for dependent in dependents {
+            if let Some(pointer) = self.pointer_manager.get_mut(dependent) {
                 pointer.invalidate();
-                true
+            }
+        }
+
+        self.mark_descendants_pending(id);
+    }
+
+    fn schedule_if_listened(&mut self, id: ProviderId) {
+        if self.pointer_manager.contains(id) && self.subscription_store.listener_count(id) > 0 {
+            self.scheduler.schedule_refresh(id);
+        }
+    }
+
+    pub fn flush(&mut self) -> FlushReport {
+        self.flush_with_budget(usize::MAX)
+    }
+
+    pub fn flush_with_budget(&mut self, max_tasks: usize) -> FlushReport {
+        let mut report = FlushReport::default();
+
+        // このflush中に失敗したProvider
+        let mut failed = BTreeSet::new();
+
+        while report.processed < max_tasks {
+            // キューからpopされる
+            let Some(task) = self.scheduler.next_refresh() else {
+                break;
+            };
+
+            let id = task.provider_id;
+
+            report.processed += 1;
+
+            if failed.contains(&id) {
+                report.skipped += 1;
+                continue;
             }
 
-            None => false,
+            if !self.pointer_manager.contains(id) || self.subscription_store.listener_count(id) == 0
+            {
+                report.skipped += 1;
+                continue;
+            }
+
+            let is_clean = matches!(self.status_by_id(id), Ok(ElementStatus::Clean));
+
+            if is_clean && !self.maybe_dirty.contains(&id) {
+                report.skipped += 1;
+                continue;
+            }
+
+            match self.ensure_by_id(id, None) {
+                Ok(()) => {
+                    report.completed += 1;
+
+                    self.scheduler.cancel_refresh(id);
+                }
+
+                Err(error) => {
+                    failed.insert(id);
+
+                    report.failures.push(RefreshFailure {
+                        provider_id: id,
+                        error,
+                    });
+                }
+            }
         }
+
+        // ⑥ 失敗したタスクは次のflushで再試行
+        for id in failed {
+            self.schedule_if_listened(id);
+        }
+
+        report.pending = self.scheduler.pending_count();
+
+        report
+    }
+
+    pub fn has_pending_refreshes(&self) -> bool {
+        self.scheduler.has_pending()
+    }
+
+    pub fn pending_refresh_count(&self) -> usize {
+        self.scheduler.pending_count()
+    }
+
+    fn mark_descendants_pending(&mut self, id: ProviderId) {
+        // idを呼び出しているProviderIdたち
+        let descendants = self.dependency_graph.descendants_of(id);
+        for &dependent in &descendants {
+            self.schedule_if_listened(dependent);
+        }
+        self.maybe_dirty.extend(descendants);
     }
 
     pub fn listen<T, F>(
@@ -192,6 +313,116 @@ impl ProviderContainer {
             .register(provider, callback, initial)
     }
 
+    pub(crate) fn rebuild_existing<T: 'static>(
+        &mut self,
+        id: ProviderId,
+        frame: &BuildFrame<'_>,
+    ) -> Result<(), ContainerError> {
+        // -------------------------
+        // ① Prepare
+        // -------------------------
+
+        let build_provider = {
+            let pointer = self
+                .pointer_manager
+                .get(id)
+                .ok_or(ContainerError::MissingState)?;
+
+            let element = pointer.typed::<T>().ok_or(ContainerError::TypeMismatch)?;
+
+            element.prepare_build()
+        };
+
+        let Some(provider) = build_provider else {
+            self.maybe_dirty.remove(&id);
+
+            return Ok(());
+        };
+
+        // -------------------------
+        // ② Build
+        // -------------------------
+
+        let (next, dependencies) = {
+            // この自伝ではBuildContextのDependenciesはからのまま
+            let context = BuildContext::new(self, frame);
+
+            let mut ref_ = Ref::new(context);
+
+            // 新しい状態を生成
+            // ここでfactoryが実行される。factory内にref.watchがあると
+            // このproviderに対応するrefのcontextが更新される
+            let next = provider.create(&mut ref_)?;
+
+            // 今回のbuild中にwatchされた依存先
+            let dependencies = ref_.into_dependencies();
+
+            (next, dependencies)
+        };
+
+        // -------------------------
+        // ③ Validate
+        // ちゃんとグラフで繋がり、ref.watchによってちゃんと接続できるか
+        // ②でdependenciesを追加する処理が追加されたらコメントアウトを消す
+        // -------------------------
+
+        for &dependency in &dependencies {
+            if self.dependency_graph.reaches(dependency, id) {
+                return Err(ContainerError::CircularDependency(id));
+            }
+        }
+
+        // -------------------------
+        // ④ Commit
+        // -------------------------
+
+        let update = {
+            let pointer = self
+                .pointer_manager
+                .get_mut(id)
+                .ok_or(ContainerError::MissingState)?;
+
+            let element = pointer
+                .typed_mut::<T>()
+                .ok_or(ContainerError::TypeMismatch)?;
+
+            element.set_value(next)
+        };
+
+        // 状態の生成に成功した場合だけグラフを更新
+        self.dependency_graph.replace_dependencies(id, dependencies);
+
+        self.maybe_dirty.remove(&id);
+
+        // -------------------------
+        // ⑤ Propagate
+        // -------------------------
+
+        if update.kind == UpdateKind::Changed {
+            // 内部の依存関係へ変更を伝播
+            self.mark_dependents_changed(id);
+
+            // -------------------------
+            // ⑥ Notify
+            // -------------------------
+
+            let pointer = self
+                .pointer_manager
+                .get(id)
+                .ok_or(ContainerError::MissingState)?;
+
+            let element = pointer.typed::<T>().ok_or(ContainerError::TypeMismatch)?;
+
+            let current = element.read_cached().ok_or(ContainerError::MissingState)?;
+
+            // 外部の購読者へ変更通知
+            self.subscription_store
+                .notify(id, update.previous.as_ref(), current)?;
+        }
+
+        Ok(())
+    }
+
     pub fn unsubscribe(&mut self, subscription: &Subscription) -> bool {
         self.subscription_store.remove(subscription)
     }
@@ -215,12 +446,33 @@ impl ProviderContainer {
 
     pub fn remove<P: ProviderBase>(&mut self, provider: &'static P) -> bool {
         let id = provider.id();
+
+        if !self.pointer_manager.contains(id) {
+            return false;
+        }
+
+        // このProviderに依存しているProviderを無効化
+        self.mark_dependents_changed(id);
+
+        // 双方向の依存関係を削除
+        self.dependency_graph.remove_node(id);
+
+        self.maybe_dirty.remove(&id);
+
+        // 外部購読者を削除
         self.subscription_store.remove_provider(id);
+
+        // Elementを削除
         self.pointer_manager.remove(id).is_some()
     }
 
     pub fn clear(&mut self) {
         self.subscription_store.clear();
+
+        self.dependency_graph.clear();
+
+        self.maybe_dirty.clear();
+
         self.pointer_manager.clear();
     }
 
