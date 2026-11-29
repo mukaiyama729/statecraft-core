@@ -156,6 +156,9 @@ impl ProviderContainer {
     }
 
     pub fn invalidate<P: ProviderBase>(&mut self, provider: &'static P) -> bool {
+        // invalidate: あるproviderが変更され場合に実行する関数
+        // providerに対応するProviderElementをdirtyに変更
+        // invalidateの実行でproviderに関連するproviderのlistenerをtaskに追加
         self.invalidate_by_id(provider.id())
     }
 
@@ -163,9 +166,14 @@ impl ProviderContainer {
         let Some(pointer) = self.pointer_manager.get_mut(id) else {
             return false;
         };
-        // 自身は確実に再計算が必要
+        // provider pointerを用いてinvalidate
         pointer.invalidate();
+        // 単純にproviderの変化を検知するlistenerが存在するなら、
+        // refresh taskをschedularにpushして追加
         self.schedule_if_listened(id);
+        // providerIdを参照しているproviderがあるなら
+        // それらのproviderでlistenerのあるものをschedularに追加 +
+        // providerを参照しているものを全てmaybe dirtyに追加
         self.mark_descendants_pending(id);
         true
     }
@@ -424,7 +432,15 @@ impl ProviderContainer {
     }
 
     pub fn unsubscribe(&mut self, subscription: &Subscription) -> bool {
-        self.subscription_store.remove(subscription)
+        let id = subscription.provider_id();
+
+        let removed = self.subscription_store.remove(subscription);
+
+        if removed && self.subscription_store.listener_count(id) == 0 {
+            self.scheduler.cancel_refresh(id);
+        }
+
+        removed
     }
 
     pub fn listener_count<P: ProviderBase>(&self, provider: &'static P) -> usize {
@@ -451,13 +467,17 @@ impl ProviderContainer {
             return false;
         }
 
-        // このProviderに依存しているProviderを無効化
+        // 依存者への変更伝播
         self.mark_dependents_changed(id);
 
-        // 双方向の依存関係を削除
+        // 依存グラフから削除
         self.dependency_graph.remove_node(id);
 
+        // Maybe dirtyから削除
         self.maybe_dirty.remove(&id);
+
+        // Schedulerから削除
+        self.scheduler.cancel_refresh(id);
 
         // 外部購読者を削除
         self.subscription_store.remove_provider(id);
@@ -467,6 +487,8 @@ impl ProviderContainer {
     }
 
     pub fn clear(&mut self) {
+        self.scheduler.clear();
+
         self.subscription_store.clear();
 
         self.dependency_graph.clear();
