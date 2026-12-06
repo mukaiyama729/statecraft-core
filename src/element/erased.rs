@@ -1,9 +1,13 @@
 use core::any::Any;
 
-use crate::provider::base::ProviderId;
+use crate::{
+    element::notifier_element::NotifierElement, notifier::notifier::Notifier,
+    provider::base::ProviderId,
+};
 
 use super::element::{ElementStatus, ProviderElement};
 
+// このErasedElementというinterfaceを通してProviderElementとNotifierElementを使用する
 pub trait ErasedElement {
     fn provider_id(&self) -> ProviderId;
 
@@ -14,6 +18,10 @@ pub trait ErasedElement {
     fn as_any(&self) -> &dyn Any;
 
     fn as_any_mut(&mut self) -> &mut dyn Any;
+
+    fn state_any(&self) -> &dyn Any;
+
+    fn state_any_mut(&mut self) -> &mut dyn Any;
 }
 
 impl<T: 'static> ErasedElement for ProviderElement<T> {
@@ -35,5 +43,43 @@ impl<T: 'static> ErasedElement for ProviderElement<T> {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn state_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn state_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+impl<N: Notifier> ErasedElement for NotifierElement<N> {
+    fn provider_id(&self) -> ProviderId {
+        self.state_element().provider_id()
+    }
+
+    fn status(&self) -> ElementStatus {
+        self.state_element().status()
+    }
+
+    fn invalidate(&mut self) {
+        self.state_element_mut().invalidate();
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn state_any(&self) -> &dyn Any {
+        self.state_element()
+    }
+
+    fn state_any_mut(&mut self) -> &mut dyn Any {
+        self.state_element_mut()
     }
 }

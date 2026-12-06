@@ -28,15 +28,11 @@ impl ProviderPointerManager {
     // ここでstaticなProviderインスタンスを以下のように保存
     // provider_id: ProviderPointer
     // ProviderPointerはProviderElementをヒープ上におくための入れ物
-    pub(crate) fn upsert<T: PartialEq + 'static>(
-        &mut self,
-        provider: &'static Provider<T>,
-    ) -> &mut ProviderPointer {
-        self.pointers.entry(provider.id()).or_insert_with(|| {
-            let element = ProviderElement::new(provider);
-
-            ProviderPointer::new(element)
-        })
+    pub(crate) fn upsert_with<F>(&mut self, id: ProviderId, factory: F) -> &mut ProviderPointer
+    where
+        F: FnOnce() -> ProviderPointer,
+    {
+        self.pointers.entry(id).or_insert_with(factory)
     }
 
     pub(crate) fn contains(&self, id: ProviderId) -> bool {

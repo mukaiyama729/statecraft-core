@@ -28,9 +28,9 @@ impl SubscriptionStore {
         }
     }
 
-    pub fn register<T: 'static, F>(
+    pub(crate) fn register<T, F>(
         &mut self,
-        provider: &'static Provider<T>,
+        provider_id: ProviderId,
         mut callback: F,
         initial: Option<&T>,
     ) -> Result<Subscription, ContainerError>
@@ -48,7 +48,6 @@ impl SubscriptionStore {
             callback(None, value);
         }
 
-        let provider_id = provider.id();
         let listener = Listener::<T, F>::new(callback);
         self.listeners
             .entry(provider_id)

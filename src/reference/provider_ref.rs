@@ -2,7 +2,7 @@ use alloc::collections::BTreeSet;
 
 use crate::{
     container::provider_container::ContainerError,
-    provider::{base::ProviderId, functional::Provider},
+    provider::{base::ProviderId, functional::Provider, readable::ReadableProvider},
     reference::build_context::BuildContext,
 };
 
@@ -19,28 +19,28 @@ impl<'a> Ref<'a> {
         self.context.frame.owner()
     }
 
-    // TはStateの一部
-    pub fn read<T: Clone + PartialEq + 'static>(
-        &mut self,
-        provider: &'static Provider<T>,
-    ) -> Result<T, ContainerError> {
+    pub fn read<P>(&mut self, provider: &'static P) -> Result<P::State, ContainerError>
+    where
+        P: ReadableProvider,
+        P::State: Clone,
+    {
         self.context
             .container
             .read_with_parent(provider, self.context.frame)
     }
 
-    pub fn watch<T>(&mut self, provider: &'static Provider<T>) -> Result<T, ContainerError>
+    pub fn watch<P>(&mut self, provider: &'static P) -> Result<P::State, ContainerError>
     where
-        T: Clone + PartialEq + 'static,
+        P: ReadableProvider,
+        P::State: Clone,
     {
-        // ① Providerの最新の状態を取得
         let value = self.read(provider)?;
 
-        // ② 今回の生成処理の依存先として記録
         self.context.add_dependency(provider.id());
 
         Ok(value)
     }
+
     pub(crate) fn into_dependencies(self) -> BTreeSet<ProviderId> {
         self.context.into_dependencies()
     }

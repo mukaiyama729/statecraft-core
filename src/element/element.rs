@@ -1,5 +1,8 @@
 use crate::{
-    provider::{base::ProviderId, functional::Provider},
+    provider::{
+        base::{ProviderBase, ProviderId},
+        functional::Provider,
+    },
     reference::{build_context::BuildContext, provider_ref::Ref},
 };
 
@@ -25,25 +28,28 @@ pub struct Update<T> {
 // 状態管理を担う。
 // Providerはあくまで状態を提供するもの
 pub struct ProviderElement<T: 'static> {
-    provider: &'static Provider<T>,
+    provider_id: ProviderId,
     value: Option<T>,
     dirty: bool,
     should_notify: fn(&T, &T) -> bool,
 }
 
 impl<T: PartialEq + 'static> ProviderElement<T> {
-    pub fn new(provider: &'static Provider<T>) -> Self {
-        Self::with_comparator(provider, |previous, next| previous != next)
+    pub fn new<P>(provider: &'static P) -> Self
+    where
+        P: ProviderBase<State = T>,
+    {
+        Self::with_comparator::<P>(provider, |previous, next| previous != next)
     }
 }
 
 impl<T: 'static> ProviderElement<T> {
-    pub fn with_comparator(
-        provider: &'static Provider<T>,
-        should_notify: fn(&T, &T) -> bool,
-    ) -> Self {
+    pub fn with_comparator<P>(provider: &'static P, should_notify: fn(&T, &T) -> bool) -> Self
+    where
+        P: ProviderBase<State = T>,
+    {
         Self {
-            provider,
+            provider_id: provider.id(),
             value: None,
             dirty: false,
             should_notify,
@@ -51,7 +57,7 @@ impl<T: 'static> ProviderElement<T> {
     }
 
     pub fn provider_id(&self) -> ProviderId {
-        self.provider.id()
+        self.provider_id
     }
 
     pub fn status(&self) -> ElementStatus {
@@ -92,11 +98,8 @@ impl<T: 'static> ProviderElement<T> {
         self.dirty = true;
     }
 
-    pub(crate) fn prepare_build(&self) -> Option<&'static Provider<T>> {
-        match self.status() {
-            ElementStatus::Clean => None,
-
-            ElementStatus::Uninitialized | ElementStatus::Dirty => Some(self.provider),
-        }
+    // ProviderElement(状態の実態)を更新する必要がある -> Providerを返却
+    pub(crate) fn needs_build(&self) -> bool {
+        self.status() != ElementStatus::Clean
     }
 }

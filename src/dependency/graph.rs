@@ -21,7 +21,7 @@ impl DependencyGraph {
         }
     }
 
-    // idが依存するprovider_idたちの取得
+    // idが依存する(がwatchする)provider_idたちの取得
     pub(crate) fn dependencies_of(&self, id: ProviderId) -> Vec<ProviderId> {
         self.dependencies
             .get(&id)
@@ -29,7 +29,7 @@ impl DependencyGraph {
             .unwrap_or_default()
     }
 
-    // idに依存するprovider_idたちの取得
+    // idに依存する(をwatchしている)provider_idたちの取得
     pub(crate) fn dependents_of(&self, id: ProviderId) -> Vec<ProviderId> {
         self.dependents
             .get(&id)

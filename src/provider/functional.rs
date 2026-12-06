@@ -1,6 +1,9 @@
 use crate::{
-    container::provider_container::ContainerError,
-    provider::base::{ProviderBase, ProviderId, ProviderMeta},
+    container::provider_container::{ContainerError, ProviderContainer},
+    provider::{
+        base::{ProviderBase, ProviderId, ProviderMeta},
+        readable::{ReadableProvider, sealed::Sealed},
+    },
     reference::provider_ref::Ref,
 };
 
@@ -55,5 +58,13 @@ impl<T: 'static> ProviderBase for Provider<T> {
 
     fn meta(&'static self) -> &'static ProviderMeta {
         &self.meta
+    }
+}
+
+impl<T: 'static> Sealed for Provider<T> {}
+
+impl<T: PartialEq + 'static> ReadableProvider for Provider<T> {
+    fn mount(&'static self, container: &mut ProviderContainer) {
+        container.mount_functional(self);
     }
 }

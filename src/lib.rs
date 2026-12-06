@@ -10,6 +10,7 @@ extern crate std;
 mod container;
 mod dependency;
 pub(crate) mod element;
+mod notifier;
 mod provider;
 mod reference;
 mod schedular;
