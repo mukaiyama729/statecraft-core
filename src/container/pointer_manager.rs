@@ -1,10 +1,6 @@
 use alloc::collections::BTreeMap;
 
-use crate::{
-    container::pointer::ProviderPointer,
-    element::element::ProviderElement,
-    provider::{base::ProviderId, functional::Provider},
-};
+use crate::{container::pointer::ProviderPointer, provider::ProviderId};
 
 pub(crate) struct ProviderPointerManager {
     pointers: BTreeMap<ProviderId, ProviderPointer>,
@@ -32,7 +28,10 @@ impl ProviderPointerManager {
     where
         F: FnOnce() -> ProviderPointer,
     {
-        self.pointers.entry(id).or_insert_with(factory)
+        let pointer = self.pointers.entry(id).or_insert_with(factory);
+        // 型を消去した後も、Job のキーと状態の保存先が同じ Provider を指すことを確認する。
+        debug_assert_eq!(id, pointer.provider_id());
+        pointer
     }
 
     pub(crate) fn contains(&self, id: ProviderId) -> bool {

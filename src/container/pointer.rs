@@ -5,12 +5,13 @@ use alloc::boxed::Box;
 use crate::{
     container::provider_container::{ContainerError, ProviderContainer},
     element::{
+        AsyncNotifierElement,
         element::{ElementStatus, ProviderElement},
         erased::ErasedElement,
         notifier_element::NotifierElement,
     },
-    notifier::notifier::Notifier,
-    provider::{base::ProviderId, functional::Provider, notifier_provider::NotifierProvider},
+    notifier::{AsyncNotifier, Notifier},
+    provider::{NotifierProvider, Provider, ProviderBase, ProviderId},
     reference::build_context::BuildFrame,
 };
 
@@ -26,6 +27,19 @@ pub(crate) struct ProviderPointer {
 }
 
 impl ProviderPointer {
+    /// mount 時に定義・状態の格納先・再計算関数を組み合わせて型を消去する。
+    pub(crate) fn from_parts<P, E>(definition: &'static P, element: E, rebuild: RebuildFn) -> Self
+    where
+        P: ProviderBase,
+        E: ErasedElement + 'static,
+    {
+        Self {
+            definition,
+            element: Box::new(element),
+            rebuild,
+        }
+    }
+
     pub(crate) fn functional<T: 'static + PartialEq>(provider: &'static Provider<T>) -> Self {
         Self {
             definition: provider,
@@ -82,5 +96,13 @@ impl ProviderPointer {
         self.element
             .as_any_mut()
             .downcast_mut::<NotifierElement<N>>()
+    }
+
+    pub(crate) fn async_notifier_element_mut<N: AsyncNotifier>(
+        &mut self,
+    ) -> Option<&mut AsyncNotifierElement<N>> {
+        self.element
+            .as_any_mut()
+            .downcast_mut::<AsyncNotifierElement<N>>()
     }
 }

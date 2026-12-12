@@ -7,11 +7,17 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
-mod container;
+pub mod async_runtime;
+pub mod container;
 mod dependency;
 pub(crate) mod element;
-mod notifier;
-mod provider;
-mod reference;
+pub mod notifier;
+pub mod provider;
+pub mod reference;
 mod schedular;
-mod subscription;
+pub mod subscription;
+
+/// 再計算の実行結果と失敗した Provider。
+pub mod scheduler {
+    pub use crate::schedular::task::{FlushReport, RefreshFailure};
+}

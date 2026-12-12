@@ -1,5 +1,11 @@
 # Provider の作成から値を読むまで
 
+> **Phase 9 の入口**　[非同期 Provider の実行例と処理の流れ](src/async_runtime/PHASE9.md) では、温度の取得から同期 Provider の再計算までを追えます。現行の `read` と `read_ref` は初期化と必要な再計算を行い、`watch` は依存先を登録します。
+
+## 初期フェーズの実装メモ
+
+以下は依存グラフと Scheduler の導入前の記録です。
+
 この文書では、`Provider` の定義から `ProviderContainer` で初期化・読み込みを行うまでの流れを説明します。`BuildFrame`、`BuildContext`、`Ref` の詳細は [`src/reference/REFERENCE.md`](src/reference/REFERENCE.md) を参照してください。
 
 ## 1. Provider と factory を定義する
@@ -150,7 +156,7 @@ BuildContext は実際に build する provider ごとに新規作成され、�
 - `container.invalidate(&A)` は A を dirty にするだけで、ensure は実行しません。依存関係の伝播がないため、その後 `listen(&C, ...)` を呼んでも C が Clean なら C は再 build されず、A も dirty のままです。
 - `container.invalidate(&C)` の後で `listen(&C, ...)` を呼ぶと、C の ensure が build に進みます。C の factory が `Ref::read(&A)` を呼ぶと、A も dirty なら A の ensure が build に進み、新しい A frame / context / Ref で再計算します。
 
-## 5. 現在の実装に関する注意
+## 5. 初期フェーズの実装に関する注意
 
 - 公開 `read` / `read_ref` は未初期化 provider を build しません。初回の初期化は、ここで示した `listen` や provider factory 内の `Ref::read` など、`ensure_initialized` を通る経路で発生します。dirty の provider に対する `read` は再 build せず、キャッシュ値を返します。
 - `BuildContext` には依存 ID 集合がありますが、現状 `Ref::read` はそこへ ID を追加せず、build 完了時に依存グラフへ登録する処理もありません。そのため、依存先の invalidate によって依存元が自動で再 build される仕組みにはなっていません。

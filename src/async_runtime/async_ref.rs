@@ -1,0 +1,119 @@
+use alloc::{boxed::Box, collections::VecDeque, rc::Rc};
+use core::{cell::RefCell, future::poll_fn, task::Poll};
+
+use crate::{
+    container::provider_container::{ContainerError, ProviderContainer},
+    provider::{ProviderId, ReadableProvider},
+};
+
+// 返す状態の型はクロージャの中だけで扱う。異なる型の要求も同じ受信箱に入る。
+pub(crate) type Request = Box<dyn FnOnce(&mut ProviderContainer, ProviderId, u64)>;
+pub(crate) type Inbox = Rc<RefCell<VecDeque<Request>>>;
+
+/// 非同期 Provider が `await` をまたいで利用できる読み取り窓口。
+///
+/// Container への借用を持たず、生成元の Future または Stream の中で使う。
+/// 非同期 Provider を読み取ると、その時点の `AsyncValue` が返る。
+/// 取得処理が完了していなければ `Loading` も返り得る。
+pub struct AsyncRef {
+    inbox: Inbox,
+}
+
+impl AsyncRef {
+    pub(crate) fn new() -> (Self, Inbox) {
+        let inbox = Rc::new(RefCell::new(VecDeque::new()));
+        (
+            Self {
+                inbox: Rc::clone(&inbox),
+            },
+            inbox,
+        )
+    }
+
+    /// 現在の状態を一度だけ読み取る。
+    pub async fn read<P>(&self, provider: &'static P) -> Result<P::State, ContainerError>
+    where
+        P: ReadableProvider,
+        P::State: Clone,
+    {
+        self.request(provider, false).await
+    }
+
+    /// 読み取りに成功した時点で依存関係を登録する。
+    /// 以降、処理の途中でも依存先が変わると再構築の対象になる。
+    pub async fn watch<P>(&self, provider: &'static P) -> Result<P::State, ContainerError>
+    where
+        P: ReadableProvider,
+        P::State: Clone,
+    {
+        self.request(provider, true).await
+    }
+
+    async fn request<P>(
+        &self,
+        provider: &'static P,
+        watch: bool,
+    ) -> Result<P::State, ContainerError>
+    where
+        P: ReadableProvider,
+        P::State: Clone,
+    {
+        let response = Rc::new(RefCell::new(None));
+        let sender = Rc::downgrade(&response);
+        self.inbox
+            .borrow_mut()
+            .push_back(Box::new(move |container, owner, generation| {
+                // 別の処理が先に完了して待ち手が破棄された場合、不要な watch を残さない。
+                if let Some(sender) = sender.upgrade() {
+                    let result = container.async_read(owner, generation, provider, watch);
+                    *sender.borrow_mut() = Some(result);
+                }
+            }));
+
+        // poll_async が応答を書き込んだ直後に同じ Job を再度 poll する。
+        // RefCell の借用は各 poll の中で終わり、待機中には持ち越さない。
+        poll_fn(move |_| match response.borrow_mut().take() {
+            Some(result) => Poll::Ready(result),
+            None => Poll::Pending,
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::{FutureProvider, Provider};
+    use core::{
+        future::Future,
+        pin::pin,
+        task::{Context, Waker},
+    };
+
+    #[test]
+    fn cancelled_watch_does_not_mount_dependency() {
+        static UNUSED: Provider<u32> = Provider::new("unused", |_| 1);
+        static OWNER: FutureProvider<(), ContainerError> = FutureProvider::new("owner", |r| {
+            Box::pin(async move {
+                // watch を一度だけ poll して、応答を受け取る前に破棄する。
+                {
+                    let mut watch = pin!(r.watch(&UNUSED));
+                    poll_fn(|cx| {
+                        assert!(watch.as_mut().poll(cx).is_pending());
+                        Poll::Ready(())
+                    })
+                    .await;
+                }
+                core::future::pending().await
+            })
+        });
+
+        let mut container = ProviderContainer::new();
+        let mut cx = Context::from_waker(Waker::noop());
+        container.read(&OWNER).unwrap();
+        container.poll_async(&mut cx);
+        container.poll_async(&mut cx);
+        assert_eq!(container.live_async_jobs(), 1);
+        assert!(!container.exists(&UNUSED));
+    }
+}

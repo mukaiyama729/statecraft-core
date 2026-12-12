@@ -1,36 +1,43 @@
-use statecraft_core::{container::ProviderContainer, provider::NotifierProvider, state::Field};
-
-struct Battery;
-impl Field<u8> for Battery {
-    type Value = u8;
-    fn get(state: &u8) -> &u8 {
-        state
-    }
-    fn get_mut(state: &mut u8) -> &mut u8 {
-        state
-    }
-}
+use statecraft_core::{
+    container::{ContainerError, ProviderContainer},
+    notifier::{Notifier, NotifierContext},
+    provider::NotifierProvider,
+    reference::Ref,
+};
 
 struct BatteryLogic {
     drain: u8,
 }
 
+impl Notifier for BatteryLogic {
+    type State = u8;
+
+    fn build(&mut self, _: &mut Ref<'_>) -> Result<u8, ContainerError> {
+        Ok(82)
+    }
+}
+
 impl BatteryLogic {
-    fn tick(&self, container: &mut ProviderContainer<u8>) {
-        container
-            .update::<Battery, _>(|battery| *battery = battery.saturating_sub(self.drain))
-            .unwrap();
+    fn tick(&self, ctx: &mut NotifierContext<'_, u8>) -> Result<(), ContainerError> {
+        ctx.update_state(|battery| battery.saturating_sub(self.drain))
     }
 }
 
 #[test]
-fn notifier_preserves_logic_without_provider_keys() {
-    const NOTIFIER: NotifierProvider<Battery, BatteryLogic> =
-        NotifierProvider::new(BatteryLogic { drain: 10 });
-    let mut container = ProviderContainer::new(82);
+fn notifier_preserves_logic_across_calls() -> Result<(), ContainerError> {
+    static BATTERY: NotifierProvider<BatteryLogic> =
+        NotifierProvider::new("battery", || BatteryLogic { drain: 10 });
+    let mut container = ProviderContainer::new();
 
-    NOTIFIER.logic().tick(&mut container);
+    container.with_notifier(&BATTERY, |logic, ctx| {
+        logic.tick(ctx)?;
+        assert_eq!(logic.drain, 10);
+        logic.drain = 5;
+        Ok(())
+    })?;
+    assert_eq!(container.read(&BATTERY)?, 72);
 
-    assert_eq!(*container.read::<Battery>().unwrap(), 72);
-    assert_eq!(NOTIFIER.logic().drain, 10);
+    container.with_notifier(&BATTERY, |logic, ctx| logic.tick(ctx))?;
+    assert_eq!(container.read(&BATTERY)?, 67);
+    Ok(())
 }
