@@ -60,6 +60,47 @@ fn read_and_update_fields_without_registration() -> Result<(), ContainerError> {
 }
 
 #[test]
+fn notifier_updates_watching_providers_before_returning() -> Result<(), ContainerError> {
+    use std::{
+        cell::RefCell,
+        rc::Rc,
+        sync::atomic::{AtomicU8, Ordering::Relaxed},
+    };
+
+    static LOW: Provider<bool> = Provider::try_new("low", |r| Ok(r.watch(&BATTERY)? < 80));
+    static LAST_UNLISTENED_VALUE: AtomicU8 = AtomicU8::new(0);
+    static UNLISTENED: Provider<u8> = Provider::try_new("unlistened", |r| {
+        let battery = r.watch(&BATTERY)?;
+        LAST_UNLISTENED_VALUE.store(battery, Relaxed);
+        Ok(battery)
+    });
+    static UNRELATED: Provider<()> = Provider::new("unrelated", |_| ());
+
+    let mut container = ProviderContainer::new();
+    let changes = Rc::new(RefCell::new(Vec::new()));
+    let observed = Rc::clone(&changes);
+    container.listen(&LOW, move |previous, next| {
+        observed.borrow_mut().push((previous.copied(), *next));
+    })?;
+    assert_eq!(container.read(&UNLISTENED)?, 82);
+
+    container.listen(&UNRELATED, |_, _| {})?;
+    container.invalidate(&UNRELATED);
+
+    container.with_notifier(&ROBOT, |_, ctx| {
+        ctx.update_state(|state| RobotState {
+            battery: 75,
+            ..*state
+        })
+    })?;
+
+    assert_eq!(*changes.borrow(), [(Some(false), true)]);
+    assert_eq!(LAST_UNLISTENED_VALUE.load(Relaxed), 75);
+    assert_eq!(container.pending_refresh_count(), 1);
+    Ok(())
+}
+
+#[test]
 fn independent_containers() -> Result<(), ContainerError> {
     let mut first = ProviderContainer::new();
     let mut second = ProviderContainer::new();

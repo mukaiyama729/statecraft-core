@@ -1,6 +1,6 @@
 use crate::{
     container::provider_container::ProviderContainer,
-    notifier::notifier::Notifier,
+    notifier::{Notifier, NotifierAccess},
     provider::{
         base::{ProviderBase, ProviderMeta},
         readable::{ReadableProvider, sealed::Sealed},
@@ -13,6 +13,11 @@ pub type NotifierFactory<N> = fn() -> N;
 pub struct NotifierProvider<N: Notifier> {
     meta: ProviderMeta,
     factory: NotifierFactory<N>,
+}
+
+/// [`crate::reference::AppRef::watch`] で Notifier の操作型を取得するための指定子。
+pub struct NotifierSelector<N: NotifierAccess> {
+    pub(crate) provider: &'static NotifierProvider<N>,
 }
 
 impl<N: Notifier> NotifierProvider<N> {
@@ -30,6 +35,12 @@ impl<N: Notifier> NotifierProvider<N> {
 
     pub(crate) fn create_notifier(&self) -> N {
         (self.factory)()
+    }
+}
+
+impl<N: NotifierAccess> NotifierProvider<N> {
+    pub fn notifier(&'static self) -> NotifierSelector<N> {
+        NotifierSelector { provider: self }
     }
 }
 

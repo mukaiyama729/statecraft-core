@@ -1,6 +1,7 @@
 use crate::{
-    async_runtime::AsyncValue, container::provider_container::ProviderContainer,
-    notifier::AsyncNotifier,
+    async_runtime::AsyncValue,
+    container::provider_container::ProviderContainer,
+    notifier::{AsyncNotifier, AsyncNotifierAccess},
 };
 
 use super::{ProviderBase, ProviderMeta, ReadableProvider, readable::sealed::Sealed};
@@ -9,6 +10,11 @@ use super::{ProviderBase, ProviderMeta, ReadableProvider, readable::sealed::Seal
 pub struct AsyncNotifierProvider<N: AsyncNotifier> {
     meta: ProviderMeta,
     factory: fn() -> N,
+}
+
+/// [`crate::reference::AppRef`] で AsyncNotifier の操作型を取得するための指定子。
+pub struct AsyncNotifierSelector<N: AsyncNotifierAccess> {
+    pub(crate) provider: &'static AsyncNotifierProvider<N>,
 }
 
 impl<N: AsyncNotifier> AsyncNotifierProvider<N> {
@@ -27,6 +33,12 @@ impl<N: AsyncNotifier> AsyncNotifierProvider<N> {
 
     pub(crate) fn create_notifier(&self) -> N {
         (self.factory)()
+    }
+}
+
+impl<N: AsyncNotifierAccess> AsyncNotifierProvider<N> {
+    pub fn notifier(&'static self) -> AsyncNotifierSelector<N> {
+        AsyncNotifierSelector { provider: self }
     }
 }
 

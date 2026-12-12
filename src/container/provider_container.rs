@@ -5,7 +5,7 @@ use crate::{
     container::{pointer::ProviderPointer, pointer_manager::ProviderPointerManager},
     dependency::DependencyGraph,
     element::element::{ElementStatus, UpdateKind},
-    notifier::{notifier::Notifier, notifier_context::NotifierContext},
+    notifier::{Notifier, NotifierAccess, NotifierContext, NotifierHandle},
     provider::{
         base::{ProviderBase, ProviderId},
         functional::Provider,
@@ -550,6 +550,19 @@ impl ProviderContainer {
         self.commit_value(id, next, Some(dependencies))
     }
 
+    /// Provider を最新化し、Notifier に紐づく利用者定義の操作型を取得する。
+    pub(crate) fn read_notifier<N: NotifierAccess>(
+        &mut self,
+        provider: &'static NotifierProvider<N>,
+    ) -> Result<N::Access<'_>, ContainerError> {
+        self.ensure_initialized(provider, None)?;
+        Ok(N::bind(NotifierHandle::new(self, provider)))
+    }
+
+    /// Notifier の操作後、更新を watch している Provider を同期的に最新化する。
+    ///
+    /// 派生 Provider の再計算に失敗した場合は、次の [`Self::read`] で再試行できる。
+    /// 再計算の予約があれば、[`Self::flush`] でも再試行できる。
     pub fn with_notifier<N, R, F>(
         &mut self,
         provider: &'static NotifierProvider<N>,
@@ -579,8 +592,19 @@ impl ProviderContainer {
         // ④ NotifierをElementへ戻す
         self.restore_notifier(id, notifier)?;
 
-        // ⑤ 実行結果を返す
+        self.refresh_dependents(id);
         result
+    }
+
+    pub(crate) fn refresh_dependents(&mut self, id: ProviderId) {
+        // 再帰的に最新化された場合も予約を取り消せるよう、候補は先に確定する。
+        let mut dependents = self.dependency_graph.descendants_of(id);
+        dependents.retain(|dependent| self.maybe_dirty.contains(dependent));
+        for dependent in dependents {
+            if self.ensure_by_id(dependent, None).is_ok() {
+                self.scheduler.cancel_refresh(dependent);
+            }
+        }
     }
 
     pub fn unsubscribe(&mut self, subscription: &Subscription) -> bool {

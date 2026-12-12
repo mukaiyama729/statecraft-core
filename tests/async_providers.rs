@@ -13,8 +13,9 @@ use statecraft_core::{
         AsyncValue::{Data, Error, Loading},
     },
     container::{ContainerError, ProviderContainer},
-    notifier::AsyncNotifier,
+    notifier::{AsyncNotifier, AsyncNotifierAccess, AsyncNotifierHandle},
     provider::{AsyncNotifierProvider, FutureProvider, Provider, StreamProvider},
+    reference::AppRef,
 };
 
 fn tick(container: &mut ProviderContainer) {
@@ -85,6 +86,59 @@ impl AsyncNotifier for Counter {
         let builds = self.builds;
         AsyncSource::Future(Box::pin(async move { Ok(r.watch(&BASE).await? + builds) }))
     }
+}
+
+struct CounterActions<'a>(AsyncNotifierHandle<'a, Counter>);
+
+impl AsyncNotifierAccess for Counter {
+    type Access<'a> = CounterActions<'a>;
+
+    fn bind<'a>(handle: AsyncNotifierHandle<'a, Self>) -> Self::Access<'a> {
+        CounterActions(handle)
+    }
+}
+
+impl CounterActions<'_> {
+    fn set_count(&mut self, count: u32) -> Result<(), ContainerError> {
+        self.0.set_state(Data(count))
+    }
+
+    fn start_count(&mut self, base: u32) -> Result<(), ContainerError> {
+        self.0.start(|counter, _| {
+            let count = base + counter.builds;
+            AsyncSource::Future(Box::pin(async move { Ok(count) }))
+        })
+    }
+}
+
+#[test]
+fn app_ref_reads_and_changes_async_notifier_state() -> Result<(), ContainerError> {
+    static COUNT: Provider<Option<u32>> =
+        Provider::try_new("count", |r| Ok(r.watch(&COUNTER)?.value().copied()));
+
+    let mut container = ProviderContainer::new();
+    let mut app = AppRef::new(&mut container);
+    let changes = Rc::new(RefCell::new(Vec::new()));
+    let observed = Rc::clone(&changes);
+    app.listen(&COUNT, move |_, value| observed.borrow_mut().push(*value))?;
+    assert_eq!(app.watch(&COUNTER)?, Loading);
+
+    app.read(COUNTER.notifier())?.set_count(99)?;
+    assert_eq!(*changes.borrow(), [Some(99)]);
+    assert_eq!(app.read(&COUNTER)?, Data(99));
+
+    app.watch(COUNTER.notifier())?.start_count(200)?;
+    assert_eq!(*changes.borrow(), [Some(99), None]);
+    assert_eq!(app.read(&COUNTER)?, Loading);
+
+    let mut cx = Context::from_waker(Waker::noop());
+    for _ in 0..2 {
+        let report = app.poll_async(&mut cx);
+        assert!(report.refresh.is_success() && report.failures.is_empty());
+    }
+    assert_eq!(*changes.borrow(), [Some(99), None, Some(201)]);
+    assert_eq!(app.read(&COUNTER)?, Data(201));
+    Ok(())
 }
 
 #[test]

@@ -9,7 +9,7 @@ use crate::{
     },
     dependency::edge::DependencyEdge,
     element::{AsyncNotifierElement, ProviderElement},
-    notifier::{AsyncNotifier, AsyncNotifierContext},
+    notifier::{AsyncNotifier, AsyncNotifierAccess, AsyncNotifierContext, AsyncNotifierHandle},
     provider::{
         AsyncNotifierProvider, FutureProvider, ProviderBase, ProviderId, ReadableProvider,
         StreamProvider,
@@ -293,6 +293,14 @@ impl ProviderContainer {
 }
 
 impl ProviderContainer {
+    pub(crate) fn read_async_notifier<N: AsyncNotifierAccess>(
+        &mut self,
+        provider: &'static AsyncNotifierProvider<N>,
+    ) -> Result<N::Access<'_>, ContainerError> {
+        self.ensure_initialized(provider, None)?;
+        Ok(N::bind(AsyncNotifierHandle::new(self, provider)))
+    }
+
     /// Notifier に同期的にアクセスする。手動で状態を設定すると実行中の Job は停止する。
     pub fn with_async_notifier<N, R, F>(
         &mut self,
