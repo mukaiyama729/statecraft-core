@@ -1,10 +1,10 @@
 # Provider の作成から値を読むまで
 
-> **Phase 9 の入口**　[非同期 Provider の実行例と処理の流れ](src/async_runtime/PHASE9.md) では、温度の取得から同期 Provider の再計算までを追えます。現行の `read` と `read_ref` は初期化と必要な再計算を行い、`watch` は依存先を登録します。
+> **現行の公開 API**　[`ARCHITECTURE.md`](ARCHITECTURE.md) は `ProviderScope`、`Consumer` / `ConsumerRef`、同期・非同期 Provider の使い方を説明します。
 
 ## 初期フェーズの実装メモ
 
-以下は依存グラフと Scheduler の導入前の記録です。
+以下は依存グラフと Scheduler、`ProviderScope` の導入前の実装記録です。例にある `ProviderContainer` は現在 crate 内部に隠されており、そのまま公開 API として使うことはできません。
 
 この文書では、`Provider` の定義から `ProviderContainer` で初期化・読み込みを行うまでの流れを説明します。`BuildFrame`、`BuildContext`、`Ref` の詳細は [`src/reference/REFERENCE.md`](src/reference/REFERENCE.md) を参照してください。
 

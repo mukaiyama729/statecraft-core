@@ -18,7 +18,12 @@ pub(crate) struct AsyncNotifierElement<N: AsyncNotifier> {
 impl<N: AsyncNotifier> AsyncNotifierElement<N> {
     pub(crate) fn new(provider: &'static AsyncNotifierProvider<N>) -> Self {
         Self {
-            state: ProviderElement::with_comparator(provider, N::update_should_notify),
+            state: ProviderElement::with_comparator(provider, |previous, next| {
+                // AsyncNotifier のカスタム comparator が Loading 遷移を抑制しても、
+                // 依存 provider が取得中/完了を判別できるよう、出入りは必ず通知する。
+                previous.is_loading() != next.is_loading()
+                    || N::update_should_notify(previous, next)
+            }),
             notifier: None,
         }
     }

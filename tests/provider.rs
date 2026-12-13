@@ -1,5 +1,6 @@
 use statecraft_core::{
-    container::{ContainerError, ProviderContainer},
+    ConsumerError, ProviderScope,
+    container::ContainerError,
     notifier::{Notifier, NotifierContext},
     provider::NotifierProvider,
     reference::Ref,
@@ -24,20 +25,25 @@ impl BatteryLogic {
 }
 
 #[test]
-fn notifier_preserves_logic_across_calls() -> Result<(), ContainerError> {
+fn notifier_preserves_logic_across_calls() -> Result<(), ConsumerError> {
     static BATTERY: NotifierProvider<BatteryLogic> =
         NotifierProvider::new("battery", || BatteryLogic { drain: 10 });
-    let mut container = ProviderContainer::new();
+    let mut scope = ProviderScope::new();
+    let mut consumer = scope.consumer();
 
-    container.with_notifier(&BATTERY, |logic, ctx| {
-        logic.tick(ctx)?;
-        assert_eq!(logic.drain, 10);
-        logic.drain = 5;
-        Ok(())
+    consumer.with_ref(&mut scope, |ref_| {
+        ref_.with_notifier(&BATTERY, |logic, ctx| {
+            logic.tick(ctx)?;
+            assert_eq!(logic.drain, 10);
+            logic.drain = 5;
+            Ok(())
+        })
     })?;
-    assert_eq!(container.read(&BATTERY)?, 72);
+    assert_eq!(consumer.with_ref(&mut scope, |r| r.read(&BATTERY))?, 72);
 
-    container.with_notifier(&BATTERY, |logic, ctx| logic.tick(ctx))?;
-    assert_eq!(container.read(&BATTERY)?, 67);
+    consumer.with_ref(&mut scope, |ref_| {
+        ref_.with_notifier(&BATTERY, |logic, ctx| logic.tick(ctx))
+    })?;
+    assert_eq!(consumer.with_ref(&mut scope, |r| r.read(&BATTERY))?, 67);
     Ok(())
 }

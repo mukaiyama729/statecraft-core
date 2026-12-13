@@ -15,7 +15,7 @@ impl SubscriptionId {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Subscription {
     id: SubscriptionId,
     provider_id: ProviderId,

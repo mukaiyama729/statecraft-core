@@ -6,7 +6,7 @@ use crate::{
     container::provider_container::ContainerError,
     provider::ProviderId,
     subscription::{
-        listener::{ErasedListener, Listener},
+        listener::{ErasedListener, Listener, SharedListener},
         subscription::{Subscription, SubscriptionId},
     },
 };
@@ -58,19 +58,44 @@ impl SubscriptionStore {
         Ok(subscription)
     }
 
+    pub(crate) fn register_shared<T, F>(
+        &mut self,
+        provider_id: ProviderId,
+        callback: F,
+    ) -> Result<Subscription, ContainerError>
+    where
+        T: 'static,
+        F: FnMut(Option<Rc<T>>, Rc<T>, Option<(u64, u64)>) + 'static,
+    {
+        let id = SubscriptionId::new(self.next_id);
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or(ContainerError::SubscriptionIdExhausted)?;
+
+        let listener = SharedListener::<T, F>::new(callback);
+        self.listeners
+            .entry(provider_id)
+            .or_default()
+            .insert(id, Box::new(listener));
+        let owner = self.owner.get_or_insert_with(|| Rc::new(()));
+        Ok(Subscription::new(id, provider_id, Rc::downgrade(owner)))
+    }
+
     pub fn notify<T: 'static>(
         &mut self,
         provider_id: ProviderId,
-        previous: Option<&T>,
-        next: &T,
+        previous: Option<Rc<T>>,
+        next: Rc<T>,
+        async_revision: Option<(u64, u64)>,
     ) -> Result<(), ContainerError> {
         let Some(listeners) = self.listeners.get_mut(&provider_id) else {
             return Ok(());
         };
-        let previous = previous.map(|v| v as &dyn Any);
-        let next = next as &dyn Any;
+        let previous = previous.as_ref().map(|value| value as &dyn Any);
+        let next = &next as &dyn Any;
         for listen in listeners.values_mut() {
-            listen.notify(previous, next)?;
+            listen.notify(previous, next, async_revision)?;
         }
         Ok(())
     }
@@ -100,6 +125,17 @@ impl SubscriptionStore {
         }
 
         removed
+    }
+
+    pub(crate) fn contains(&self, subscription: &Subscription) -> bool {
+        let Some(owner) = self.owner.as_ref() else {
+            return false;
+        };
+        subscription.belongs_to(owner)
+            && self
+                .listeners
+                .get(&subscription.provider_id())
+                .is_some_and(|listeners| listeners.contains_key(&subscription.id()))
     }
 
     pub(crate) fn remove_provider(&mut self, provider_id: ProviderId) {

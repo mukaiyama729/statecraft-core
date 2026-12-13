@@ -1,6 +1,6 @@
 # BuildFrame・BuildContext・Ref リファレンス
 
-この文書は、provider の factory を実行するときに使う `BuildFrame`、`BuildContext`、`Ref` の責務と相互関係を説明します。実装を変更した際は、この文書の「現状の注意点」もあわせて見直してください。
+この文書は、provider の factory が使う `Ref` と、その内部実装である `BuildFrame` / `BuildContext` の責務を説明します。アプリ側の読み取り・購読には `ProviderScope` から作る `Consumer` と短命な `ConsumerRef` を使います。
 
 ## 役割の一覧
 
@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `BuildFrame` | いま生成中の provider と、その親の生成経路を表す。祖先に同じ provider があるかを調べ、再帰的な読み込みの循環を検出する。 | 現在の `ProviderId` と親 frame への参照 |
 | `BuildContext` | factory 実行中の読み込みに必要なコンテキストを束ねる。 | `ProviderContainer` への可変借用、現在の `BuildFrame` への参照、依存 ID の集合 |
-| `Ref` | provider factory が使う読み取り用の窓口。生成中 provider の ID を返し、別 provider の値を読む。 | `BuildContext` |
+| `Ref` | provider factory が使う読み取り・依存追跡用の窓口。`read` は値を読み、`watch` は値を読み依存を記録する。 | `BuildContext` |
 
 ### 型の関係
 
@@ -19,7 +19,7 @@ flowchart LR
     Context -->|"&mut borrow"| Container[ProviderContainer]
     Context -->|"参照する"| Frame["BuildFrame: 現在の provider"]
     Frame -->|"parent"| Parent["親 BuildFrame …"]
-    Context -.->|"BTreeSet: 現状 read と未接続"| Dependencies["依存 ProviderId 集合"]
+    Context -.->|"watch で記録"| Dependencies["依存 ProviderId 集合"]
 ```
 
 ## 生成時の呼び出し順
@@ -69,9 +69,9 @@ sequenceDiagram
 
 - `container: &mut ProviderContainer` は、現在のコンテナを可変借用します。この借用を使って `Ref::read` は依存先を読み込みます。factory 実行中、この借用が有効です。
 - `frame: &BuildFrame` は、読み込み元 provider とその祖先経路を示します。依存先の読み込み時に循環を検査するために使います。
-- `dependencies: BTreeSet<ProviderId>` は、build 中に記録された依存 ID を重複なく保持します。`add_dependency(id)` は ID を集合に挿入し、`into_dependencies(self)` は集合を取り出してコンテキストを消費します。
+- `dependencies: BTreeSet<ProviderId>` は、build 中に `watch` した依存 ID を重複なく保持します。`add_dependency(id)` は ID を集合に挿入し、`into_parts(self)` は集合と lifecycle scope を取り出します。
 
-依存集合の記録 API は用意されていますが、現状は `Ref::read` から `add_dependency` が呼ばれず、`ensure_initialized` から `into_dependencies` も呼ばれません。そのため `Ref::read` で読んだ provider ID はこの集合に記録されず、`BuildContext` から `DependencyGraph` への登録も行われていません。現在の循環検出は `BuildFrame` の親子経路で行われます。
+`Ref::watch` と `Ref::watch_family` が依存 ID を記録し、factory が終わると Container が依存グラフを更新します。`Ref::read` と `Ref::read_family` は値を読むだけで、変更による再計算を要求しません。循環検出は依存グラフと、build 中の親子経路の両方で行います。
 
 ## `Ref`: provider factory の読み取り窓口
 
@@ -87,14 +87,32 @@ sequenceDiagram
 
 読み込みが失敗すると `ContainerError` を返します。たとえば祖先経路に同じ provider がある場合の `CircularDependency`、型の不一致を検出した `TypeMismatch`、キャッシュ状態がない場合の `MissingState` があります。factory が `TryProviderFactory` の場合、そのエラーを `Provider::create` と `ensure_initialized` が呼び出し元へ伝播します。
 
+### `watch(provider)`
+
+`watch` は `read` と同じ値を返し、provider の ID を現在の build の依存集合に追加します。次の再計算で `watch` されなくなった依存は外れます。`watch_family` は指定した Family メンバーを同じ方法で追跡します。
+
 ## 可視性とライフタイム
 
 - `BuildFrame` と `BuildContext` は `pub(crate)` で、ライブラリ内部の実装型です。生成関数・field も crate 内部からのみ使われます。
-- `Ref` とその `provider_id` / `read` メソッドはソース上 `pub` ですが、`lib.rs` は親の `reference` module を `mod reference;` として非公開にしています。したがって `reference::provider_ref::Ref` というパス自体は外部 crate に公開されていません。`ProviderFactory` の型エイリアスは factory の引数型として `Ref` を使います。
+- `Ref` と `reference::provider_ref::Ref` のパスは公開されていますが、生成子は crate 内部に限られます。利用側が `Ref` を作るのではなく、provider factory の引数として受け取ります。`ConsumerRef` も公開されていますが、これは `Consumer::build` / `Consumer::with_ref` が短時間だけ渡す別の窓口です。
 - `BuildContext<'a>` はコンテナの可変借用と frame への参照を保持し、`Ref<'a>` はその context を所有します。factory に渡される `&mut Ref<'a>` とこれらの借用は build の間に限定され、コンテナをまたいで `Ref` を保持する設計ではありません。
 
-## 現状の注意点
+## 公開 API と内部境界
 
-公開 `ProviderContainer::read_ref` は、現在 `prepare_build()` の戻り値を破棄し、`ensure_initialized` を呼び出しません。このため、未初期化 provider に対する `read_ref` は factory を実行せず、`MissingState` になります。dirty の provider も再 build されず、キャッシュ済みの値を返します。`read` も `read_ref` の結果を clone するだけです。一方、`listen` / `listen_with_options` は `ensure_initialized` を呼び、provider factory 内の `Ref::read` は `read_with_parent` 経由で同じ build 処理に入ります。
+`ProviderContainer` は `ProviderScope` の内部にあり、利用側から直接作成したり mount したりできません。アプリは `scope.consumer()` で Consumer を作り、`Consumer::build` または `Consumer::with_ref` に渡される `ConsumerRef` を通じて `read` / `watch` / `listen` などを行います。Provider factory の `Ref` は factory 実行中だけ使われ、Consumer の `ConsumerRef` はそれぞれの build または event callback の間だけ使われます。
 
-したがって、上記の Prepare / Build / Commit の説明は `ensure_initialized` が呼ばれる経路の挙動です。公開 read API の挙動を変更した場合は、この注意点と呼び出し順の説明を更新してください。
+`ConsumerRef::read_ref` が返す借用は、その ConsumerRef の操作中に限られます。scope の非同期処理は `ProviderScope::poll_async` で進めます。
+
+## Embassy task からの利用
+
+[`statecraft-core-embassy`](../../integrations/embassy/README.md) の `ScopeDriver` は、
+`ProviderScope` と `Consumer` を所有し、Embassy の task waker を使って
+`poll_async` を自動で呼び出します。`build_consumer` は watch set を作り、
+`run` の command handler は `with_consumer` で同期的な入力を処理します。
+poll report には `AsyncPollReport` と Consumer の dirty 状態が含まれるため、
+アプリは再 build や表示更新を別の command として通知できます。
+
+この driver も既存の `ConsumerRef` の短い borrow 境界を保ちます。Embassy から
+`ConsumerRef` を直接保持する必要はありません。実行可能な使用例は
+[`battery.rs`](../../examples/battery.rs) と
+[`async_updates.rs`](../../examples/async_updates.rs) を参照してください。

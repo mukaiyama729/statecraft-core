@@ -36,6 +36,7 @@ pub(crate) enum JobEvent {
 
 pub(crate) struct AsyncJob {
     pub(crate) generation: u64,
+    pub(crate) start_revision: u64,
     pub(crate) inbox: Inbox,
     // 再 build 中に watch が再登録されるまで、以前の依存先を自動破棄から保護する。
     pub(crate) restart_dependencies: BTreeSet<ProviderId>,
@@ -46,6 +47,7 @@ pub(crate) struct AsyncJob {
 impl AsyncJob {
     pub(crate) fn new<T: 'static, E: 'static>(
         generation: u64,
+        start_revision: u64,
         inbox: Inbox,
         mut source: AsyncSource<T, E>,
     ) -> Self {
@@ -67,13 +69,14 @@ impl AsyncJob {
             JobEvent::Value {
                 // watch で登録済みの依存関係は結果の反映後にも残す。
                 commit: Box::new(move |container, id| {
-                    container.commit_value(id, AsyncValue::from(result), None)
+                    container.commit_async_value(id, AsyncValue::from(result), None, generation)
                 }),
                 finished,
             }
         });
         Self {
             generation,
+            start_revision,
             inbox,
             restart_dependencies: BTreeSet::new(),
             has_yielded_item: false,

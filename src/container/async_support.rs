@@ -1,11 +1,13 @@
 //! 非同期 Provider の入口は read → mount → rebuild → start_async。
 //! ここで Loading を返し、以降は poll_async が要求の処理と結果の反映を担う。
 
+use alloc::{boxed::Box, rc::Rc, vec::Vec};
 use core::task::Context;
 
 use crate::{
     async_runtime::{
-        AsyncJob, AsyncPollReport, AsyncRef, AsyncSource, AsyncValue, Inbox, JobEvent,
+        AsyncJob, AsyncPollReport, AsyncRef, AsyncSource, AsyncUpdate, AsyncUpdatesSender,
+        AsyncValue, Inbox, JobEvent,
     },
     dependency::edge::DependencyEdge,
     element::{AsyncNotifierElement, ProviderElement},
@@ -128,7 +130,8 @@ impl ProviderContainer {
         reset_dependencies: bool,
     ) -> Result<(), ContainerError> {
         let generation = self.async_runtime.allocate_generation()?;
-        let mut job = AsyncJob::new(generation, inbox, source);
+        let start_revision = self.async_runtime.current_revision();
+        let mut job = AsyncJob::new(generation, start_revision, inbox, source);
 
         if reset_dependencies {
             // 次の watch より先に flush しても、直前の依存先を再利用できるようにする。
@@ -145,7 +148,8 @@ impl ProviderContainer {
         }
 
         // 古い Job が使うリソースは、Job 自体を停止してから Scope で解放する。
-        self.async_runtime.remove(id);
+        self.remove_async_watch_subscriptions(id);
+        self.async_runtime.cancel_job(id);
         if reset_dependencies || self.lifecycle.scope_mut(id).is_none() {
             self.lifecycle.end_scope(id);
             self.lifecycle.install_scope(id, LifecycleScope::new());
@@ -153,7 +157,7 @@ impl ProviderContainer {
 
         // build は watch を一から集め直す。追加操作は既存の watch を引き継ぐ。
         let dependencies = reset_dependencies.then(Default::default);
-        self.commit_value(id, AsyncValue::<T, E>::Loading, dependencies)?;
+        self.commit_async_value(id, AsyncValue::<T, E>::Loading, dependencies, generation)?;
         self.async_runtime.install(id, job);
         Ok(())
     }
@@ -179,6 +183,97 @@ impl ProviderContainer {
             watch,
             |container, frame| container.read_with_parent(provider, frame),
         )
+    }
+
+    /// Registers a replaying state listener without adding a dependency edge.
+    /// The reader's job start revision is used so delayed calls still receive
+    /// the source states that were published before the watch request ran.
+    pub(crate) fn async_register_watch_updates<P>(
+        &mut self,
+        owner: ProviderId,
+        generation: u64,
+        provider: &'static P,
+        sender: AsyncUpdatesSender<P::State>,
+        active: alloc::rc::Weak<core::cell::Cell<bool>>,
+    ) -> Result<(), ContainerError>
+    where
+        P: ReadableProvider,
+        P::State: 'static,
+    {
+        self.check_async_generation(owner, generation)?;
+        if owner == provider.id() {
+            return Err(ContainerError::CircularDependency(owner));
+        }
+        let started_at = self.async_runtime.job_start_revision(owner, generation)?;
+
+        self.ensure_initialized(provider, None)?;
+        self.check_async_generation(owner, generation)?;
+
+        let current = self
+            .pointer_manager
+            .get(provider.id())
+            .ok_or(ContainerError::MissingState)?
+            .typed::<P::State>()
+            .ok_or(ContainerError::TypeMismatch)?
+            .shared_cached()
+            .ok_or(ContainerError::MissingState)?;
+        let current_erased: Rc<dyn core::any::Any> = current;
+        let states = self
+            .async_runtime
+            .replay_states(provider.id(), started_at, current_erased)
+            .into_iter()
+            .map(|(revision, source_generation, state)| {
+                let state =
+                    Rc::downcast::<P::State>(state).map_err(|_| ContainerError::TypeMismatch)?;
+                Ok(AsyncUpdate {
+                    revision,
+                    generation: source_generation,
+                    state,
+                })
+            })
+            .collect::<Result<Vec<_>, ContainerError>>()?;
+        for state in states {
+            sender.push(state);
+        }
+
+        let live_sender = sender.clone();
+        let subscription = self.listen_shared(provider, move |_, next, revision| {
+            let (revision, source_generation) = revision.unwrap_or((0, 0));
+            live_sender.push(AsyncUpdate {
+                revision,
+                generation: source_generation,
+                state: next,
+            });
+        })?;
+        self.async_runtime.own_watch_subscription(
+            owner,
+            generation,
+            subscription,
+            active,
+            Box::new({
+                let close_sender = sender.clone();
+                move || close_sender.close()
+            }),
+        );
+        sender.complete_setup();
+        Ok(())
+    }
+
+    pub(crate) fn remove_async_watch_subscriptions(&mut self, owner: ProviderId) {
+        for subscription in self.async_runtime.take_watch_subscriptions(owner) {
+            self.unsubscribe(&subscription);
+        }
+    }
+
+    pub(crate) fn cleanup_inactive_async_watch_subscriptions(&mut self) {
+        for subscription in self.async_runtime.take_inactive_watch_subscriptions() {
+            self.unsubscribe(&subscription);
+        }
+    }
+
+    pub(crate) fn finish_async_job(&mut self, id: ProviderId, generation: u64) {
+        self.remove_async_watch_subscriptions(id);
+        self.async_runtime.finish_job(id, generation);
     }
 
     pub(crate) fn async_family_read<A, T>(
@@ -306,12 +401,28 @@ impl ProviderContainer {
         };
         let mut should_wake = false;
 
-        for id in self.async_runtime.job_ids() {
+        // flush で開始された Job は、この flush 中に Loading を下流へ伝えた直後。
+        // ここで世代を固定し、後続 Job の要求処理などが同じ poll 内で新しく開始した
+        // 世代を完了まで進めない。新世代は次回の poll 冒頭の flush で Loading を
+        // 下流へ伝えてから poll される。
+        let jobs: Vec<_> = self
+            .async_runtime
+            .job_ids()
+            .into_iter()
+            .filter_map(|id| self.async_runtime.job(id).map(|job| (id, job.generation)))
+            .collect();
+
+        for (id, generation) in jobs {
             // 検証中に再構築されても、Scope の前に旧 Job を解放できるようにする。
             let Some(job) = self.async_runtime.job(id) else {
+                should_wake = true;
                 continue;
             };
-            let generation = job.generation;
+            if job.generation != generation || !self.async_runtime.is_current(id, generation) {
+                should_wake = true;
+                continue;
+            }
+
             let had_requests = !job.inbox.borrow().is_empty();
             match self.prepare_async_job(id, generation) {
                 Ok(true) => {
@@ -332,7 +443,21 @@ impl ProviderContainer {
                 }
             }
 
+            // prepare_async_job は inbox request を実行し、その過程で provider が
+            // 再構築されることがある。snapshot と世代が異なれば、次回の flush に
+            // Loading の伝播を任せてから新しい Job を進める。
+            if !self.async_runtime.is_current(id, generation)
+                || !self
+                    .async_runtime
+                    .job(id)
+                    .is_some_and(|job| job.generation == generation)
+            {
+                should_wake = true;
+                continue;
+            }
+
             let Some(mut job) = self.async_runtime.take_job(id) else {
+                should_wake = true;
                 continue;
             };
             match job.poll(cx) {
@@ -359,9 +484,14 @@ impl ProviderContainer {
                         job.has_yielded_item = true;
                         self.async_runtime.put_back(id, job);
                         should_wake = true;
+                    } else {
+                        self.finish_async_job(id, generation);
                     }
                 }
-                JobEvent::Finished => {} // Stream 終了後も Element の最後の値を残す。
+                JobEvent::Finished => {
+                    // Stream 終了後も Element の最後の値を残す。
+                    self.finish_async_job(id, generation);
+                }
             }
         }
 
@@ -416,7 +546,8 @@ impl ProviderContainer {
         next: AsyncValue<T, E>,
     ) -> Result<(), ContainerError> {
         let generation = self.async_runtime.allocate_generation()?;
-        self.commit_value(id, next, None)?;
+        self.remove_async_watch_subscriptions(id);
+        self.commit_async_value(id, next, None, generation)?;
         self.async_runtime.stop(id, generation);
         Ok(())
     }

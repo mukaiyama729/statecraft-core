@@ -1,4 +1,4 @@
-use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeSet, rc::Rc, vec::Vec};
 use core::any::Any;
 
 use crate::{
@@ -44,6 +44,7 @@ pub enum ContainerError {
     SubscriptionIdExhausted,
     NotifierUnavailable,
     AsyncGenerationExhausted,
+    AsyncRevisionExhausted,
     StaleGeneration(ProviderId),
     FamilyIdExhausted,
 }
@@ -271,6 +272,7 @@ impl ProviderContainer {
     }
 
     pub fn flush_with_budget(&mut self, max_tasks: usize) -> FlushReport {
+        self.cleanup_inactive_async_watch_subscriptions();
         let mut report = FlushReport::default();
 
         // このflush中に失敗したProvider
@@ -373,6 +375,23 @@ impl ProviderContainer {
     {
         self.ensure_initialized(provider, None)?;
         self.register_listener(provider.id(), callback, fire_immediately)
+    }
+
+    pub(crate) fn listen_shared<P, F>(
+        &mut self,
+        provider: &'static P,
+        callback: F,
+    ) -> Result<Subscription, ContainerError>
+    where
+        P: ReadableProvider,
+        F: FnMut(Option<Rc<P::State>>, Rc<P::State>, Option<(u64, u64)>) + 'static,
+    {
+        self.ensure_initialized(provider, None)?;
+        let subscription = self
+            .subscription_store
+            .register_shared(provider.id(), callback)?;
+        self.reconcile_lifecycle();
+        Ok(subscription)
     }
 
     fn register_listener<T, F>(
@@ -529,6 +548,26 @@ impl ProviderContainer {
         next: T,
         dependencies: Option<BTreeSet<ProviderId>>,
     ) -> Result<(), ContainerError> {
+        self.commit_value_inner(id, next, dependencies, None)
+    }
+
+    pub(crate) fn commit_async_value<T: 'static>(
+        &mut self,
+        id: ProviderId,
+        next: T,
+        dependencies: Option<BTreeSet<ProviderId>>,
+        generation: u64,
+    ) -> Result<(), ContainerError> {
+        self.commit_value_inner(id, next, dependencies, Some(generation))
+    }
+
+    fn commit_value_inner<T: 'static>(
+        &mut self,
+        id: ProviderId,
+        next: T,
+        dependencies: Option<BTreeSet<ProviderId>>,
+        async_generation: Option<u64>,
+    ) -> Result<(), ContainerError> {
         // ① 新しい依存関係の循環チェック
         if let Some(dependencies) = &dependencies {
             for &dependency in dependencies {
@@ -536,6 +575,9 @@ impl ProviderContainer {
                     return Err(ContainerError::CircularDependency(id));
                 }
             }
+        }
+        if async_generation.is_some() {
+            self.async_runtime.ensure_revision_available()?;
         }
 
         // ② 状態を更新
@@ -574,8 +616,25 @@ impl ProviderContainer {
             .ok_or(ContainerError::MissingState)?;
         let element = pointer.typed::<T>().ok_or(ContainerError::TypeMismatch)?;
         let current = element.read_cached().ok_or(ContainerError::MissingState)?;
-        let previous = update.previous.as_ref();
-        let previous_any = previous.map(|value| value as &dyn Any);
+        let current_shared = element
+            .shared_cached()
+            .ok_or(ContainerError::MissingState)?;
+        let previous = update.previous;
+        let previous_value = previous.as_deref();
+
+        let async_revision = if let Some(generation) = async_generation {
+            let previous_erased = previous
+                .as_ref()
+                .map(|state| Rc::clone(state) as Rc<dyn Any>);
+            Some(
+                self.async_runtime
+                    .publish_state(id, generation, previous_erased)?,
+            )
+        } else {
+            None
+        };
+
+        let previous_any = previous_value.map(|value| value as &dyn Any);
         for observer in &mut self.observers {
             match update.kind {
                 UpdateKind::Initialized => observer.did_add(id, current),
@@ -585,7 +644,8 @@ impl ProviderContainer {
         }
 
         if update.kind == UpdateKind::Changed {
-            self.subscription_store.notify(id, previous, current)?;
+            self.subscription_store
+                .notify(id, previous, current_shared, async_revision)?;
         }
 
         Ok(())
@@ -740,6 +800,10 @@ impl ProviderContainer {
         removed
     }
 
+    pub(crate) fn has_subscription(&self, subscription: &Subscription) -> bool {
+        self.subscription_store.contains(subscription)
+    }
+
     /// この Provider が現在 watch している直接の依存先の数。
     pub fn dependency_count<P: ProviderBase>(&self, provider: &'static P) -> usize {
         self.dependency_graph.dependency_count(provider.id())
@@ -775,7 +839,10 @@ impl ProviderContainer {
     }
 
     pub fn exists<P: ProviderBase>(&self, provider: &'static P) -> bool {
-        self.pointer_manager.contains(provider.id())
+        self.pointer_manager
+            .get(provider.id())
+            .and_then(|pointer| pointer.typed::<P::State>())
+            .is_some_and(|element| element.read_cached().is_some())
     }
 
     pub fn remove<P: ProviderBase>(&mut self, provider: &'static P) -> bool {
@@ -794,6 +861,10 @@ impl ProviderContainer {
         // 依存者への変更伝播
         self.mark_dependents_changed(id);
 
+        self.remove_async_watch_subscriptions(id);
+        for subscription in self.async_runtime.take_source_watch_subscriptions(id) {
+            self.unsubscribe(&subscription);
+        }
         self.async_runtime.remove(id);
         self.lifecycle.remove(id);
 

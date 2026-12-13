@@ -5,3 +5,9 @@ edition = "2024"
 
 [dependencies]
 futures-core = { version = "0.3", default-features = false }
+
+[dev-dependencies]
+critical-section = { version = "1.2", features = ["std"] }
+embassy-executor = { version = "0.10", features = ["platform-std", "executor-thread"] }
+embassy-sync = { version = "0.9", default-features = false }
+statecraft-core-embassy = { path = "integrations/embassy" }

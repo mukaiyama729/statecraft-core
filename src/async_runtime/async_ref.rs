@@ -2,6 +2,7 @@ use alloc::{boxed::Box, collections::VecDeque, rc::Rc};
 use core::{cell::RefCell, future::poll_fn, task::Poll};
 
 use crate::{
+    async_runtime::{AsyncUpdates, AsyncUpdatesSender},
     container::provider_container::{ContainerError, ProviderContainer},
     lifecycle::KeepAliveLink,
     provider::{Family, ProviderId, ReadableProvider},
@@ -10,6 +11,30 @@ use crate::{
 // 返す状態の型はクロージャの中だけで扱う。異なる型の要求も同じ受信箱に入る。
 pub(crate) type Request = Box<dyn FnOnce(&mut ProviderContainer, ProviderId, u64)>;
 pub(crate) type Inbox = Rc<RefCell<VecDeque<Request>>>;
+
+struct PendingUpdatesRequest<T> {
+    sender: Option<AsyncUpdatesSender<T>>,
+}
+
+impl<T> PendingUpdatesRequest<T> {
+    fn new(sender: AsyncUpdatesSender<T>) -> Self {
+        Self {
+            sender: Some(sender),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.sender = None;
+    }
+}
+
+impl<T> Drop for PendingUpdatesRequest<T> {
+    fn drop(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            sender.close();
+        }
+    }
+}
 
 /// 非同期 Provider が `await` をまたいで状態や Lifecycle にアクセスする窓口。
 ///
@@ -48,6 +73,51 @@ impl AsyncRef {
         P::State: Clone,
     {
         self.request(provider, true).await
+    }
+
+    /// Queues a subscription to every state transition since this async job
+    /// began, then to future transitions. Unlike [`Self::watch`], this does not
+    /// restart the current job when the source changes. The returned stream is
+    /// pending until the runtime processes the request.
+    ///
+    /// The scope retains history for all async providers while any async job is
+    /// alive, because the upstream may not be known until this method is reached.
+    /// A long-running job can therefore retain an unbounded number of snapshots.
+    /// Use this with asynchronous providers; synchronous providers do not have
+    /// async transition revisions or replay history.
+    pub fn watch_updates<P>(&self, provider: &'static P) -> AsyncUpdates<P::State>
+    where
+        P: ReadableProvider,
+        P::State: 'static,
+    {
+        let updates = AsyncUpdates::pending();
+        let sender = updates.sender();
+        let request_sender = sender.clone();
+        let active = updates.active();
+        let request_active = active.clone();
+        let mut registration = PendingUpdatesRequest::new(sender);
+        self.inbox
+            .borrow_mut()
+            .push_back(Box::new(move |container, owner, generation| {
+                let Some(flag) = request_active.upgrade() else {
+                    return;
+                };
+                if !flag.get() {
+                    return;
+                }
+
+                if let Err(error) = container.async_register_watch_updates(
+                    owner,
+                    generation,
+                    provider,
+                    request_sender.clone(),
+                    active,
+                ) {
+                    request_sender.fail(error);
+                }
+                registration.disarm();
+            }));
+        updates
     }
 
     /// 指定した引数の Family メンバーの状態を一度だけ読み取る。

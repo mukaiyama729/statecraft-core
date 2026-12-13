@@ -1,3 +1,5 @@
+use alloc::rc::Rc;
+
 use crate::provider::{ProviderBase, ProviderId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +25,7 @@ pub struct Update<T> {
 // Providerはあくまで状態を提供するもの
 pub struct ProviderElement<T: 'static> {
     provider_id: ProviderId,
-    value: Option<T>,
+    value: Option<Rc<T>>,
     dirty: bool,
     should_notify: fn(&T, &T) -> bool,
 }
@@ -69,15 +71,20 @@ impl<T: 'static> ProviderElement<T> {
     }
 
     pub fn read_cached(&self) -> Option<&T> {
-        self.value.as_ref()
+        self.value.as_deref()
     }
 
-    pub(crate) fn set_value(&mut self, next: T) -> Update<T> {
+    pub(crate) fn shared_cached(&self) -> Option<Rc<T>> {
+        self.value.clone()
+    }
+
+    pub(crate) fn set_value(&mut self, next: T) -> Update<Rc<T>> {
+        let next = Rc::new(next);
         let kind = match self.value.as_ref() {
             None => UpdateKind::Initialized,
 
             Some(previous) => {
-                if (self.should_notify)(previous, &next) {
+                if (self.should_notify)(previous, next.as_ref()) {
                     UpdateKind::Changed
                 } else {
                     UpdateKind::Unchanged

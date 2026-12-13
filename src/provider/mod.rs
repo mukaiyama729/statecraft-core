@@ -5,7 +5,7 @@ pub mod functional;
 mod future_provider;
 pub mod notifier_provider;
 mod overrides;
-pub mod readable;
+pub(crate) mod readable;
 mod select;
 mod stream_provider;
 
@@ -19,6 +19,6 @@ pub use functional::Provider;
 pub use future_provider::{FutureFactory, FutureProvider};
 pub use notifier_provider::NotifierProvider;
 pub(crate) use overrides::OverrideRegistry;
-pub use readable::ReadableProvider;
+pub(crate) use readable::ReadableProvider;
 pub use select::SelectProvider;
 pub use stream_provider::{StreamFactory, StreamProvider};
