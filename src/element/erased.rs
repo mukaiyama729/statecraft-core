@@ -7,7 +7,7 @@ use crate::{
 
 use super::element::{ElementStatus, ProviderElement};
 
-// このErasedElementというinterfaceを通してProviderElementとNotifierElementを使用する
+// as_any は Element 全体、state_any は共通の読み書きに使う ProviderElement を返す。
 pub trait ErasedElement {
     fn provider_id(&self) -> ProviderId;
 
@@ -46,11 +46,11 @@ impl<T: 'static> ErasedElement for ProviderElement<T> {
     }
 
     fn state_any(&self) -> &dyn Any {
-        self
+        self.as_any()
     }
 
     fn state_any_mut(&mut self) -> &mut dyn Any {
-        self
+        self.as_any_mut()
     }
 }
 

@@ -37,7 +37,11 @@ impl DependencyGraph {
             .unwrap_or_default()
     }
 
-    fn add_edge(&mut self, edge: DependencyEdge) {
+    pub(crate) fn dependency_count(&self, id: ProviderId) -> usize {
+        self.dependencies.get(&id).map_or(0, BTreeSet::len)
+    }
+
+    pub(crate) fn add_edge(&mut self, edge: DependencyEdge) {
         self.dependencies
             .entry(edge.subscriber)
             .or_default()

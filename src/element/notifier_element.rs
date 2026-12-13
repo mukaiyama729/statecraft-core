@@ -1,8 +1,4 @@
-use crate::{
-    element::element::ProviderElement,
-    notifier::notifier::Notifier,
-    provider::{functional::Provider, notifier_provider::NotifierProvider},
-};
+use crate::{element::ProviderElement, notifier::Notifier, provider::NotifierProvider};
 
 // stateとしてProviderElementを保持しstateのvalueが実際の管理state
 pub(crate) struct NotifierElement<N: Notifier> {

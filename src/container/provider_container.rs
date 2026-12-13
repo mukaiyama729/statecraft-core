@@ -1,6 +1,7 @@
 use alloc::collections::BTreeSet;
 
 use crate::{
+    async_runtime::AsyncRuntime,
     container::{pointer::ProviderPointer, pointer_manager::ProviderPointerManager},
     dependency::DependencyGraph,
     element::element::{ElementStatus, UpdateKind},
@@ -19,8 +20,12 @@ use crate::{
         schedular::Scheduler,
         task::{FlushReport, RefreshFailure},
     },
-    subscription::{Subscription, subscription_store::SubscriptionStore},
+    subscription::{Subscription, SubscriptionStore},
 };
+
+#[path = "async_support.rs"]
+mod async_support;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContainerError {
     TypeMismatch,
@@ -28,6 +33,8 @@ pub enum ContainerError {
     CircularDependency(ProviderId),
     SubscriptionIdExhausted,
     NotifierUnavailable,
+    AsyncGenerationExhausted,
+    StaleGeneration(ProviderId),
 }
 
 pub struct ProviderContainer {
@@ -36,6 +43,7 @@ pub struct ProviderContainer {
     dependency_graph: DependencyGraph,
     maybe_dirty: BTreeSet<ProviderId>,
     scheduler: Scheduler,
+    async_runtime: AsyncRuntime,
 }
 
 impl ProviderContainer {
@@ -46,6 +54,7 @@ impl ProviderContainer {
             dependency_graph: DependencyGraph::new(),
             maybe_dirty: BTreeSet::new(),
             scheduler: Scheduler::new(),
+            async_runtime: AsyncRuntime::new(),
         }
     }
 
@@ -65,8 +74,7 @@ impl ProviderContainer {
         P: ReadableProvider,
         P::State: Clone,
     {
-        self.read_ref_with_parent(provider, Some(parent))
-            .map(Clone::clone)
+        self.read_ref_with_parent(provider, Some(parent)).cloned()
     }
 
     fn read_ref_with_parent<P: ReadableProvider>(
@@ -107,21 +115,18 @@ impl ProviderContainer {
             .ok_or(ContainerError::MissingState)
     }
 
+    // rebuild_existingもrebuild_notifierも必ずこのensure_by_idによって実行される
     fn ensure_by_id(
         &mut self,
         id: ProviderId,
         parent: Option<&BuildFrame<'_>>,
     ) -> Result<(), ContainerError> {
         // ① 循環参照を検出
-        if let Some(parent) = parent {
-            if parent.contains(id) {
-                return Err(ContainerError::CircularDependency(id));
-            }
+        if parent.is_some_and(|frame| frame.contains(id)) {
+            return Err(ContainerError::CircularDependency(id));
         }
 
-        // BuildFrameで
-        // id: 呼び出し側のproviderId
-        // parent: watchで呼び出される側のproviderのframe
+        // id は今から最新化する Provider。parent は read / watch を要求した側の履歴。
         let frame = BuildFrame::new(id, parent);
 
         // ② 依存先が変化した可能性を確認
@@ -149,12 +154,14 @@ impl ProviderContainer {
         }
 
         // ④ 型消去された再計算関数を取得
+        // 同期版の rebuild_existing / rebuild_notifier と同様、非同期版も mount 時に登録される。
         let rebuild = {
             let pointer = self
                 .pointer_manager
                 .get(id)
                 .ok_or(ContainerError::MissingState)?;
 
+            // 非同期版の rebuild は Loading と Job の登録までを行う。
             pointer.rebuild_fn()
         };
 
@@ -167,7 +174,7 @@ impl ProviderContainer {
         P: ReadableProvider,
         P::State: Clone,
     {
-        self.read_ref(provider).map(Clone::clone)
+        self.read_ref(provider).cloned()
     }
 
     pub fn invalidate<P: ProviderBase>(&mut self, provider: &'static P) -> bool {
@@ -183,12 +190,9 @@ impl ProviderContainer {
         };
         // provider pointerを用いてinvalidate
         pointer.invalidate();
-        // 単純にproviderの変化を検知するlistenerが存在するなら、
-        // refresh taskをschedularにpushして追加
+        // 購読中の Provider と、開始済みの非同期 Provider を再計算の対象にする。
         self.schedule_if_listened(id);
-        // providerIdを参照しているproviderがあるなら
-        // それらのproviderでlistenerのあるものをschedularに追加 +
-        // providerを参照しているものを全てmaybe dirtyに追加
+        // 下流では依存先の値が実際に変わるまで再計算を保留する。
         self.mark_descendants_pending(id);
         true
     }
@@ -205,8 +209,15 @@ impl ProviderContainer {
         self.mark_descendants_pending(id);
     }
 
+    fn should_schedule(&self, id: ProviderId) -> bool {
+        // Future 完了後にも世代が残るので、購読者がいなくても依存先の変更を追える。
+        self.pointer_manager.contains(id)
+            && (self.subscription_store.listener_count(id) > 0
+                || self.async_runtime.has_generation(id))
+    }
+
     fn schedule_if_listened(&mut self, id: ProviderId) {
-        if self.pointer_manager.contains(id) && self.subscription_store.listener_count(id) > 0 {
+        if self.should_schedule(id) {
             self.scheduler.schedule_refresh(id);
         }
     }
@@ -236,8 +247,7 @@ impl ProviderContainer {
                 continue;
             }
 
-            if !self.pointer_manager.contains(id) || self.subscription_store.listener_count(id) == 0
-            {
+            if !self.should_schedule(id) {
                 report.skipped += 1;
                 continue;
             }
@@ -578,11 +588,16 @@ impl ProviderContainer {
 
         let removed = self.subscription_store.remove(subscription);
 
-        if removed && self.subscription_store.listener_count(id) == 0 {
+        if removed && !self.should_schedule(id) {
             self.scheduler.cancel_refresh(id);
         }
 
         removed
+    }
+
+    /// この Provider が現在 watch している直接の依存先の数。
+    pub fn dependency_count<P: ProviderBase>(&self, provider: &'static P) -> usize {
+        self.dependency_graph.dependency_count(provider.id())
     }
 
     pub fn listener_count<P: ProviderBase>(&self, provider: &'static P) -> usize {
@@ -628,6 +643,8 @@ impl ProviderContainer {
         // 依存者への変更伝播
         self.mark_dependents_changed(id);
 
+        self.async_runtime.remove(id);
+
         // 依存グラフから削除
         self.dependency_graph.remove_node(id);
 
@@ -645,6 +662,7 @@ impl ProviderContainer {
     }
 
     pub fn clear(&mut self) {
+        self.async_runtime.clear();
         self.scheduler.clear();
 
         self.subscription_store.clear();

@@ -2,7 +2,7 @@ use alloc::collections::BTreeSet;
 
 use crate::{
     container::provider_container::ContainerError,
-    provider::{base::ProviderId, functional::Provider, readable::ReadableProvider},
+    provider::{ProviderId, ReadableProvider},
     reference::build_context::BuildContext,
 };
 

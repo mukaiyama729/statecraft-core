@@ -1,113 +1,110 @@
-use statecraft_core::{container::ProviderContainer, state::Field};
+use statecraft_core::{
+    container::{ContainerError, ProviderContainer},
+    notifier::Notifier,
+    provider::{NotifierProvider, Provider},
+    reference::Ref,
+};
 
+#[derive(Clone, PartialEq)]
 struct RobotState {
     pir_detected: bool,
     usb_connected: bool,
     battery: u8,
 }
 
-struct Pir;
-impl Field<RobotState> for Pir {
-    type Value = bool;
-    fn get(state: &RobotState) -> &bool {
-        &state.pir_detected
-    }
-    fn get_mut(state: &mut RobotState) -> &mut bool {
-        &mut state.pir_detected
+struct Robot;
+
+impl Notifier for Robot {
+    type State = RobotState;
+
+    fn build(&mut self, _: &mut Ref<'_>) -> Result<RobotState, ContainerError> {
+        Ok(RobotState {
+            pir_detected: false,
+            usb_connected: true,
+            battery: 82,
+        })
     }
 }
 
-struct Usb;
-impl Field<RobotState> for Usb {
-    type Value = bool;
-    fn get(state: &RobotState) -> &bool {
-        &state.usb_connected
-    }
-    fn get_mut(state: &mut RobotState) -> &mut bool {
-        &mut state.usb_connected
-    }
-}
-
-struct Battery;
-impl Field<RobotState> for Battery {
-    type Value = u8;
-    fn get(state: &RobotState) -> &u8 {
-        &state.battery
-    }
-    fn get_mut(state: &mut RobotState) -> &mut u8 {
-        &mut state.battery
-    }
-}
+static ROBOT: NotifierProvider<Robot> = NotifierProvider::new("robot", || Robot);
+static BATTERY: Provider<u8> = Provider::try_new("battery", |r| Ok(r.watch(&ROBOT)?.battery));
 
 #[test]
-fn read_and_update_fields_without_registration() {
-    let mut container = ProviderContainer::new(RobotState {
-        pir_detected: false,
-        usb_connected: true,
-        battery: 82,
-    });
+fn read_and_update_fields_without_registration() -> Result<(), ContainerError> {
+    let mut container = ProviderContainer::new();
+    let initial = container.read_ref(&ROBOT)?;
+    assert!(!initial.pir_detected);
+    assert!(initial.usb_connected);
+    assert_eq!(container.read(&BATTERY)?, 82);
 
-    assert!(!*container.read::<Pir>().unwrap());
-    assert!(*container.read::<Usb>().unwrap());
-    assert_eq!(*container.read::<Battery>().unwrap(), 82);
-
-    container.set::<Pir>(true).unwrap();
-    container.set::<Usb>(false).unwrap();
-    container.set::<Battery>(90).unwrap();
-    let previous = container
-        .update::<Battery, _>(|battery| {
-            let previous = *battery;
-            *battery -= 10;
-            previous
-        })
-        .unwrap();
+    let previous = container.with_notifier(&ROBOT, |_, ctx| {
+        ctx.set_state(RobotState {
+            pir_detected: true,
+            usb_connected: false,
+            battery: 90,
+        })?;
+        let previous = ctx.state()?.battery;
+        ctx.update_state(|state| RobotState {
+            battery: state.battery - 10,
+            ..*state
+        })?;
+        Ok(previous)
+    })?;
 
     assert_eq!(previous, 90);
-    assert_eq!(*container.read::<Battery>().unwrap(), 80);
-    assert!(*container.read::<Pir>().unwrap());
-    assert!(!*container.read::<Usb>().unwrap());
+    assert_eq!(container.read(&BATTERY)?, 80);
+    let updated = container.read_ref(&ROBOT)?;
+    assert!(updated.pir_detected);
+    assert!(!updated.usb_connected);
+    Ok(())
 }
 
 #[test]
-fn independent_containers() {
-    let mut first = ProviderContainer::new(RobotState {
-        pir_detected: false,
-        usb_connected: false,
-        battery: 82,
-    });
-    let second = ProviderContainer::new(RobotState {
-        pir_detected: true,
-        usb_connected: true,
-        battery: 30,
-    });
+fn independent_containers() -> Result<(), ContainerError> {
+    let mut first = ProviderContainer::new();
+    let mut second = ProviderContainer::new();
+    second.with_notifier(&ROBOT, |_, ctx| {
+        ctx.set_state(RobotState {
+            pir_detected: true,
+            usb_connected: true,
+            battery: 30,
+        })
+    })?;
+    first.with_notifier(&ROBOT, |_, ctx| {
+        ctx.update_state(|state| RobotState {
+            battery: 100,
+            ..*state
+        })
+    })?;
 
-    first.set::<Battery>(100).unwrap();
-
-    assert_eq!(*first.read::<Battery>().unwrap(), 100);
-    assert_eq!(*second.read::<Battery>().unwrap(), 30);
+    assert_eq!(first.read(&BATTERY)?, 100);
+    assert_eq!(second.read(&BATTERY)?, 30);
+    Ok(())
 }
 
 #[test]
-fn read_borrows_owned_state_without_copying() {
+fn read_ref_borrows_owned_state_without_copying() -> Result<(), ContainerError> {
     struct Text;
-    impl Field<String> for Text {
-        type Value = String;
-        fn get(state: &String) -> &String {
-            state
-        }
-        fn get_mut(state: &mut String) -> &mut String {
-            state
+    impl Notifier for Text {
+        type State = String;
+
+        fn build(&mut self, _: &mut Ref<'_>) -> Result<String, ContainerError> {
+            Ok(String::from("local state"))
         }
     }
 
-    let mut container = ProviderContainer::new(String::from("local state"));
-    let value = container.read::<Text>().unwrap();
+    static TEXT: NotifierProvider<Text> = NotifierProvider::new("text", || Text);
+    let mut container = ProviderContainer::new();
+    let value = container.read_ref(&TEXT)?;
     assert_eq!(value, "local state");
-    assert!(core::ptr::eq(value, container.read::<Text>().unwrap()));
+    // 2 回目の read_ref は Container を再借用するため、バッファのアドレスだけを残す。
+    let buffer = value.as_ptr();
+    assert_eq!(buffer, container.read_ref(&TEXT)?.as_ptr());
 
     let suffix = String::from(" updated");
-    container
-        .update::<Text, _>(move |text| text.push_str(&suffix))
-        .unwrap();
-    assert_eq!(container.read::<Text>().unwrap(), "local state updated");
+    container.with_notifier(&TEXT, |_, ctx| {
+        ctx.update_state(move |text| text.clone() + &suffix)
+    })?;
+    assert_eq!(container.read_ref(&TEXT)?, "local state updated");
+    Ok(())
 }
