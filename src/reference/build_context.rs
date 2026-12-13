@@ -1,6 +1,9 @@
 use alloc::collections::BTreeSet;
 
-use crate::{container::provider_container::ProviderContainer, provider::base::ProviderId};
+use crate::{
+    container::provider_container::ProviderContainer, lifecycle::LifecycleScope,
+    provider::base::ProviderId,
+};
 
 pub(crate) struct BuildFrame<'a> {
     owner: ProviderId,
@@ -35,6 +38,7 @@ pub(crate) struct BuildContext<'a> {
     pub(crate) container: &'a mut ProviderContainer,
     pub(crate) frame: &'a BuildFrame<'a>,
     dependencies: BTreeSet<ProviderId>,
+    pub(crate) scope: LifecycleScope,
 }
 
 impl<'a> BuildContext<'a> {
@@ -43,6 +47,7 @@ impl<'a> BuildContext<'a> {
             container,
             frame,
             dependencies: BTreeSet::new(),
+            scope: LifecycleScope::new(),
         }
     }
 
@@ -50,7 +55,7 @@ impl<'a> BuildContext<'a> {
         self.dependencies.insert(id);
     }
 
-    pub(crate) fn into_dependencies(self) -> BTreeSet<ProviderId> {
-        self.dependencies
+    pub(crate) fn into_parts(self) -> (BTreeSet<ProviderId>, LifecycleScope) {
+        (self.dependencies, self.scope)
     }
 }

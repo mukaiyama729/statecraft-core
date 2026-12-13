@@ -26,6 +26,8 @@ pub struct FlushReport {
     pub skipped: usize,
     pub failures: Vec<RefreshFailure>,
     pub pending: usize,
+    /// この flush 境界で自動破棄した Provider の数。
+    pub disposed: usize,
 }
 
 impl FlushReport {

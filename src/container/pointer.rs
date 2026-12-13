@@ -24,6 +24,7 @@ pub(crate) struct ProviderPointer {
     definition: &'static dyn Any,
     element: Box<dyn ErasedElement>,
     rebuild: RebuildFn,
+    argument: Option<Box<dyn Any>>,
 }
 
 impl ProviderPointer {
@@ -37,25 +38,33 @@ impl ProviderPointer {
             definition,
             element: Box::new(element),
             rebuild,
+            argument: None,
         }
     }
 
     pub(crate) fn functional<T: 'static + PartialEq>(provider: &'static Provider<T>) -> Self {
-        Self {
-            definition: provider,
-            element: Box::new(ProviderElement::new(provider)),
-            rebuild: ProviderContainer::rebuild_existing::<T>,
-        }
+        Self::from_parts(
+            provider,
+            ProviderElement::new(provider),
+            ProviderContainer::rebuild_existing::<T>,
+        )
     }
 
     pub(crate) fn notifier<N: Notifier>(provider: &'static NotifierProvider<N>) -> Self {
-        Self {
-            definition: provider,
+        Self::from_parts(
+            provider,
+            NotifierElement::new(provider),
+            ProviderContainer::rebuild_notifier::<N>,
+        )
+    }
 
-            element: Box::new(NotifierElement::new(provider)),
+    pub(crate) fn with_argument<A: 'static>(mut self, argument: A) -> Self {
+        self.argument = Some(Box::new(argument));
+        self
+    }
 
-            rebuild: ProviderContainer::rebuild_notifier::<N>,
-        }
+    pub(crate) fn argument<A: 'static>(&self) -> Option<&A> {
+        self.argument.as_ref()?.downcast_ref::<A>()
     }
 
     pub(crate) fn provider_id(&self) -> ProviderId {

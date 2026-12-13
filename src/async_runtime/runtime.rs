@@ -61,6 +61,16 @@ impl AsyncRuntime {
         self.jobs.keys().copied().collect()
     }
 
+    pub(crate) fn job(&self, id: ProviderId) -> Option<&AsyncJob> {
+        self.jobs.get(&id)
+    }
+
+    pub(crate) fn confirm_dependency(&mut self, id: ProviderId, dependency: ProviderId) {
+        if let Some(job) = self.jobs.get_mut(&id) {
+            job.restart_dependencies.remove(&dependency);
+        }
+    }
+
     pub(crate) fn take_job(&mut self, id: ProviderId) -> Option<AsyncJob> {
         self.jobs.remove(&id)
     }
