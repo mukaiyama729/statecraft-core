@@ -268,28 +268,6 @@ impl ProviderContainer {
     }
 
     // 要求を処理できたら、同じ一巡で Future に応答を渡す。
-    fn prepare_async_job(
-        &mut self,
-        id: ProviderId,
-        generation: u64,
-    ) -> Result<bool, ContainerError> {
-        if !self.validate_async_job(id, generation)? {
-            return Ok(false);
-        }
-        // 要求が Container を使う前に RefCell の可変借用を終了する。
-        let Some(job) = self.async_runtime.job(id) else {
-            return Ok(false);
-        };
-        let requests = core::mem::take(&mut *job.inbox.borrow_mut());
-        if requests.is_empty() {
-            return Ok(true);
-        }
-        for request in requests {
-            request(self, id, generation);
-        }
-        self.validate_async_job(id, generation)
-    }
-
     /// 再計算を flush し、登録済みの各 Future / Stream を最大 1 回 poll する。
     ///
     /// 初回は呼び出し側が駆動する。要求の処理や Stream の続きがあるときは
@@ -300,26 +278,35 @@ impl ProviderContainer {
     /// 通常の依存として保持される。終了しない Stream は、再登録前の依存先を
     /// 次の再生成や Job の停止まで保持し続けることがある。
     pub fn poll_async(&mut self, cx: &mut Context<'_>) -> AsyncPollReport {
+        self.poll_async_with_budget(cx, usize::MAX)
+    }
+
+    /// Flush と非同期 Job を処理し、一回に再計算する予約数を制限する。
+    ///
+    /// Job は依存関係の検証と Mailbox の処理が終わるまで Runtime に残す。
+    /// これにより、検証で世代が変わったときも旧 Future を先に Drop してから
+    /// LifecycleScope を終了できる。
+    pub fn poll_async_with_budget(
+        &mut self,
+        cx: &mut Context<'_>,
+        refresh_budget: usize,
+    ) -> AsyncPollReport {
         let mut report = AsyncPollReport {
-            refresh: self.flush(),
+            refresh: self.flush_with_budget(refresh_budget),
             ..AsyncPollReport::default()
         };
         let mut should_wake = false;
 
         for id in self.async_runtime.job_ids() {
-            // 検証中に再構築されても、Scope の前に旧 Job を解放できるようにする。
-            let Some(job) = self.async_runtime.job(id) else {
+            // Job 自体は take せず、Generation と Inbox だけを複製して検証する。
+            let Some((generation, inbox)) = self.async_runtime.job_info(id) else {
                 continue;
             };
-            let generation = job.generation;
-            let had_requests = !job.inbox.borrow().is_empty();
-            match self.prepare_async_job(id, generation) {
-                Ok(true) => {
-                    // 要求の処理中に別の Provider が初めて起動した場合も次の一巡が必要。
-                    should_wake |= had_requests;
-                }
+
+            match self.validate_async_job(id, generation) {
+                Ok(true) => {}
                 Ok(false) => {
-                    // 再計算で入った新しい Job は次の一巡で処理する。
+                    // 検証が Job を再生成した。新 Job を次の poll で開始する。
                     should_wake = true;
                     continue;
                 }
@@ -332,6 +319,31 @@ impl ProviderContainer {
                 }
             }
 
+            // Mailbox の borrow は要求を実行する前に解放する。要求処理で
+            // Job が再生成されても、旧 Inbox の残りを捨てず stale generation
+            // の応答を完了させる（各 request が世代検査を行う）。
+            let requests = core::mem::take(&mut *inbox.borrow_mut());
+            let had_requests = !requests.is_empty();
+            for request in requests {
+                request(self, id, generation);
+            }
+
+            match self.validate_async_job(id, generation) {
+                Ok(true) => {}
+                Ok(false) => {
+                    should_wake = true;
+                    continue;
+                }
+                Err(error) => {
+                    report.failures.push(RefreshFailure {
+                        provider_id: id,
+                        error,
+                    });
+                    continue;
+                }
+            }
+
+            // Job 情報の参照を確認し、両方の検証後にはじめて取り出す。
             let Some(mut job) = self.async_runtime.take_job(id) else {
                 continue;
             };
@@ -341,7 +353,7 @@ impl ProviderContainer {
                     self.async_runtime.put_back(id, job);
                 }
                 JobEvent::Value { commit, finished } => {
-                    if !self.async_runtime.is_current(id, job.generation) {
+                    if !self.async_runtime.is_current(id, generation) {
                         should_wake = true;
                         continue;
                     }
@@ -351,7 +363,8 @@ impl ProviderContainer {
                             error,
                         });
                     } else {
-                        // flush で別の Provider が失敗していても、今回の通知先は次に処理する。
+                        // 別の Provider の refresh が失敗していても、今回の
+                        // commit で予約された依存者は次に処理する。
                         should_wake |= self.has_pending_refreshes();
                     }
                     if !finished {
@@ -363,14 +376,19 @@ impl ProviderContainer {
                 }
                 JobEvent::Finished => {} // Stream 終了後も Element の最後の値を残す。
             }
+
+            // 応答を受け取った AsyncRef の Future を同じ起床中に再開する。
+            should_wake |= had_requests;
         }
 
-        self.flush_disposals();
+        report.refresh.disposed += self.flush_disposals();
+        report.refresh.pending = self.pending_refresh_count();
         report.live_jobs = self.live_async_jobs();
+        let new_jobs = self.async_runtime.take_new_job_pending();
         let retry_refresh = self.has_pending_refreshes()
             && report.refresh.is_success()
             && report.failures.is_empty();
-        if should_wake || retry_refresh {
+        if should_wake || new_jobs || retry_refresh {
             cx.waker().wake_by_ref();
         }
         report

@@ -48,6 +48,17 @@ pub enum ContainerError {
     FamilyIdExhausted,
 }
 
+/// Controls which mounted providers are eagerly scheduled after an invalidation.
+///
+/// `Observed` keeps the default lazy behavior: only providers with listeners or
+/// active async jobs are eagerly refreshed. `AllMounted` schedules every
+/// mounted provider affected by a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshPolicy {
+    Observed,
+    AllMounted,
+}
+
 pub struct ProviderContainer {
     pointer_manager: ProviderPointerManager,
     subscription_store: SubscriptionStore,
@@ -60,6 +71,7 @@ pub struct ProviderContainer {
     families: FamilyRegistry,
     overrides: OverrideRegistry,
     observers: Vec<Box<dyn ProviderObserver>>,
+    refresh_policy: RefreshPolicy,
 }
 
 impl ProviderContainer {
@@ -76,6 +88,22 @@ impl ProviderContainer {
             families: FamilyRegistry::new(),
             overrides: OverrideRegistry::new(),
             observers: Vec::new(),
+            refresh_policy: RefreshPolicy::Observed,
+        }
+    }
+
+    /// Selects whether invalidation eagerly refreshes observed providers or all
+    /// mounted providers.
+    pub fn set_refresh_policy(&mut self, policy: RefreshPolicy) {
+        self.refresh_policy = policy;
+
+        for id in self.lifecycle.ids() {
+            let needs_refresh = !matches!(self.status_by_id(id), Ok(ElementStatus::Clean))
+                || self.maybe_dirty.contains(&id);
+
+            if needs_refresh {
+                self.schedule_if_listened(id);
+            }
         }
     }
 
@@ -254,10 +282,18 @@ impl ProviderContainer {
     }
 
     fn should_schedule(&self, id: ProviderId) -> bool {
-        // Future 完了後にも世代が残るので、購読者がいなくても依存先の変更を追える。
-        self.pointer_manager.contains(id)
-            && (self.subscription_store.listener_count(id) > 0
-                || self.async_runtime.has_generation(id))
+        if !self.pointer_manager.contains(id) {
+            return false;
+        }
+
+        match self.refresh_policy {
+            RefreshPolicy::AllMounted => true,
+            RefreshPolicy::Observed => {
+                // Future 完了後にも世代が残るので、購読者がいなくても依存先の変更を追える。
+                self.subscription_store.listener_count(id) > 0
+                    || self.async_runtime.has_generation(id)
+            }
+        }
     }
 
     fn schedule_if_listened(&mut self, id: ProviderId) {
