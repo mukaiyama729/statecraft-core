@@ -45,7 +45,9 @@ impl<T: 'static, E: 'static> ProviderBase for StreamProvider<T, E> {
 
 impl<T: 'static, E: 'static> Sealed for StreamProvider<T, E> {}
 
-impl<T: PartialEq + 'static, E: PartialEq + 'static> ReadableProvider for StreamProvider<T, E> {
+impl<T: Clone + PartialEq + 'static, E: Clone + PartialEq + 'static> ReadableProvider
+    for StreamProvider<T, E>
+{
     fn mount(&'static self, container: &mut ProviderContainer) {
         container.mount_stream(self);
     }

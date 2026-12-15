@@ -66,6 +66,7 @@ pub struct ProviderContainer {
     maybe_dirty: BTreeSet<ProviderId>,
     scheduler: Scheduler,
     async_runtime: AsyncRuntime,
+    async_refresh_requested: BTreeSet<ProviderId>,
     lifecycle: LifecycleStore,
     dispose_queue: DisposeQueue,
     families: FamilyRegistry,
@@ -83,6 +84,7 @@ impl ProviderContainer {
             maybe_dirty: BTreeSet::new(),
             scheduler: Scheduler::new(),
             async_runtime: AsyncRuntime::new(),
+            async_refresh_requested: BTreeSet::new(),
             lifecycle: LifecycleStore::new(),
             dispose_queue: DisposeQueue::new(),
             families: FamilyRegistry::new(),
@@ -262,6 +264,11 @@ impl ProviderContainer {
         };
         // provider pointerを用いてinvalidate
         pointer.invalidate();
+        // 完了済みの FutureProvider を明示的に再実行する場合も世代は残っている。
+        // 依存変更による無効化は mark_dependents_changed 経由なのでここには入らない。
+        if self.async_runtime.has_generation(id) {
+            self.async_refresh_requested.insert(id);
+        }
         // 購読中の Provider と、開始済みの非同期 Provider を再計算の対象にする。
         self.schedule_if_listened(id);
         // 下流では依存先の値が実際に変わるまで再計算を保留する。
@@ -831,6 +838,7 @@ impl ProviderContainer {
         self.mark_dependents_changed(id);
 
         self.async_runtime.remove(id);
+        self.async_refresh_requested.remove(&id);
         self.lifecycle.remove(id);
 
         // 依存グラフから削除
@@ -864,6 +872,7 @@ impl ProviderContainer {
             self.lifecycle.ids()
         };
         self.async_runtime.clear();
+        self.async_refresh_requested.clear();
         self.lifecycle.clear();
         self.dispose_queue.clear();
         self.scheduler.clear();

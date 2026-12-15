@@ -12,6 +12,16 @@ embassy-time = { version = "0.5", optional = true }
 default = []
 embassy = ["dep:embassy-sync", "dep:embassy-time"]
 
+[[example]]
+name = "provider_sync"
+path = "example/provider_sync.rs"
+required-features = ["embassy"]
+
+[[example]]
+name = "raspi_jetson"
+path = "example/raspi_jetson.rs"
+required-features = ["embassy"]
+
 [dev-dependencies]
 critical-section = { version = "1", features = ["std"] }
 embassy-time = { version = "0.5", features = ["mock-driver", "generic-queue-16"] }

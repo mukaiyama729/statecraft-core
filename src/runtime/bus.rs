@@ -4,7 +4,7 @@ use embassy_sync::{
     blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, signal::Signal,
 };
 
-use super::{command::Command, handle::StateHandle};
+use super::{command::Command, handle::StateHandle, runtime_ref::RuntimeRef};
 
 /// Cross-task command bus for one container runtime.
 ///
@@ -30,6 +30,11 @@ impl<const N: usize> StateBus<N> {
 
     pub fn handle(&'static self) -> StateHandle<N> {
         StateHandle::new(self)
+    }
+
+    /// Obtain a runtime reference for reading, watching, and invalidating providers.
+    pub fn ref_(&'static self) -> RuntimeRef<N> {
+        self.handle()
     }
 
     pub(super) fn claim(&self) {

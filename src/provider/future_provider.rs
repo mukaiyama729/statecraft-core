@@ -43,7 +43,9 @@ impl<T: 'static, E: 'static> ProviderBase for FutureProvider<T, E> {
 
 impl<T: 'static, E: 'static> Sealed for FutureProvider<T, E> {}
 
-impl<T: PartialEq + 'static, E: PartialEq + 'static> ReadableProvider for FutureProvider<T, E> {
+impl<T: Clone + PartialEq + 'static, E: Clone + PartialEq + 'static> ReadableProvider
+    for FutureProvider<T, E>
+{
     fn mount(&'static self, container: &mut ProviderContainer) {
         container.mount_future(self);
     }

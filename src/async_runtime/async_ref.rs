@@ -2,6 +2,7 @@ use alloc::{boxed::Box, collections::VecDeque, rc::Rc};
 use core::{cell::RefCell, future::poll_fn, task::Poll};
 
 use crate::{
+    async_runtime::AsyncValue,
     container::provider_container::{ContainerError, ProviderContainer},
     lifecycle::KeepAliveLink,
     provider::{Family, ProviderId, ReadableProvider},
@@ -48,6 +49,30 @@ impl AsyncRef {
         P::State: Clone,
     {
         self.request(provider, true).await
+    }
+
+    /// Wait for the watched async provider to finish successfully or with an error.
+    ///
+    /// If the provider is still loading, this build remains pending. A change to the
+    /// watched provider invalidates the current generation, causing this build to be
+    /// dropped and started again with the latest state. This follows the runtime's
+    /// restart-on-dependency-change model; it does not pin one future generation.
+    pub async fn watch_data<P, T, E>(
+        &self,
+        provider: &'static P,
+    ) -> Result<Result<T, E>, ContainerError>
+    where
+        P: ReadableProvider<State = AsyncValue<T, E>>,
+        T: Clone,
+        E: Clone,
+    {
+        match self.watch(provider).await? {
+            AsyncValue::Data(value) => Ok(Ok(value)),
+            AsyncValue::Error(error) => Ok(Err(error)),
+            AsyncValue::Loading | AsyncValue::Refreshing(_) | AsyncValue::Reloading(_) => {
+                core::future::pending().await
+            }
+        }
     }
 
     /// 指定した引数の Family メンバーの状態を一度だけ読み取る。

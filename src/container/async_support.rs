@@ -23,7 +23,7 @@ use super::{ContainerError, ProviderContainer, ProviderPointer};
 
 // mount は定義、状態の保存先、再計算関数を結び付ける。再読込で Job を増やさない。
 impl ProviderContainer {
-    pub(crate) fn mount_future<T: PartialEq + 'static, E: PartialEq + 'static>(
+    pub(crate) fn mount_future<T: Clone + PartialEq + 'static, E: Clone + PartialEq + 'static>(
         &mut self,
         provider: &'static FutureProvider<T, E>,
     ) {
@@ -36,7 +36,7 @@ impl ProviderContainer {
         });
     }
 
-    pub(crate) fn mount_stream<T: PartialEq + 'static, E: PartialEq + 'static>(
+    pub(crate) fn mount_stream<T: Clone + PartialEq + 'static, E: Clone + PartialEq + 'static>(
         &mut self,
         provider: &'static StreamProvider<T, E>,
     ) {
@@ -73,7 +73,7 @@ impl ProviderContainer {
             .ok_or(ContainerError::TypeMismatch)
     }
 
-    fn rebuild_future<T: PartialEq + 'static, E: PartialEq + 'static>(
+    fn rebuild_future<T: Clone + PartialEq + 'static, E: Clone + PartialEq + 'static>(
         &mut self,
         id: ProviderId,
         _frame: &BuildFrame<'_>,
@@ -83,7 +83,7 @@ impl ProviderContainer {
         self.start_async(id, inbox, AsyncSource::Future(provider.create(ref_)), true)
     }
 
-    fn rebuild_stream<T: PartialEq + 'static, E: PartialEq + 'static>(
+    fn rebuild_stream<T: Clone + PartialEq + 'static, E: Clone + PartialEq + 'static>(
         &mut self,
         id: ProviderId,
         _frame: &BuildFrame<'_>,
@@ -120,7 +120,7 @@ impl ProviderContainer {
         self.start_async(id, inbox, source, true)
     }
 
-    fn start_async<T: 'static, E: 'static>(
+    fn start_async<T: Clone + 'static, E: Clone + 'static>(
         &mut self,
         id: ProviderId,
         inbox: Inbox,
@@ -129,6 +129,21 @@ impl ProviderContainer {
     ) -> Result<(), ContainerError> {
         let generation = self.async_runtime.allocate_generation()?;
         let mut job = AsyncJob::new(generation, inbox, source);
+
+        // Preserve the last settled value while reloading. An explicit invalidate
+        // is distinct from a dependency-triggered rebuild so consumers can show
+        // a refresh indicator without discarding the previous result.
+        let previous = self
+            .cached_state::<AsyncValue<T, E>>(id)
+            .ok()
+            .and_then(AsyncValue::last_result)
+            .map(|result| result.map(Clone::clone).map_err(Clone::clone));
+        let manual_refresh = self.async_refresh_requested.contains(&id) || !reset_dependencies;
+        let next = match previous {
+            Some(previous) if manual_refresh => AsyncValue::Refreshing(previous),
+            Some(previous) => AsyncValue::Reloading(previous),
+            None => AsyncValue::Loading,
+        };
 
         if reset_dependencies {
             // 次の watch より先に flush しても、直前の依存先を再利用できるようにする。
@@ -153,8 +168,9 @@ impl ProviderContainer {
 
         // build は watch を一から集め直す。追加操作は既存の watch を引き継ぐ。
         let dependencies = reset_dependencies.then(Default::default);
-        self.commit_value(id, AsyncValue::<T, E>::Loading, dependencies)?;
+        self.commit_value(id, next, dependencies)?;
         self.async_runtime.install(id, job);
+        self.async_refresh_requested.remove(&id);
         Ok(())
     }
 }
@@ -651,7 +667,11 @@ mod tests {
                 Box::pin(async move {
                     if r.watch(&USE_SOURCE).await? {
                         match r.watch(&SOURCE).await? {
-                            AsyncValue::Data(value) => Ok(value * 2),
+                            AsyncValue::Data(value)
+                            | AsyncValue::Refreshing(Ok(value))
+                            | AsyncValue::Reloading(Ok(value)) => Ok(value * 2),
+                            AsyncValue::Refreshing(Err(error))
+                            | AsyncValue::Reloading(Err(error)) => Err(error),
                             AsyncValue::Loading => Ok(0),
                             AsyncValue::Error(error) => Err(error),
                         }
@@ -722,7 +742,11 @@ mod tests {
                     emitted: false,
                     later: Some(Box::pin(async move {
                         match r.watch(&SOURCE).await? {
-                            AsyncValue::Data(value) => Ok(value * 2),
+                            AsyncValue::Data(value)
+                            | AsyncValue::Refreshing(Ok(value))
+                            | AsyncValue::Reloading(Ok(value)) => Ok(value * 2),
+                            AsyncValue::Refreshing(Err(error))
+                            | AsyncValue::Reloading(Err(error)) => Err(error),
                             AsyncValue::Loading => Ok(0),
                             AsyncValue::Error(error) => Err(error),
                         }
@@ -821,7 +845,7 @@ mod tests {
                 AsyncSource::Future(Box::pin(async { Ok(100) }))
             })
             .unwrap();
-        assert_eq!(container.read(&COUNTER), Ok(AsyncValue::Loading));
+        assert_eq!(container.read(&COUNTER), Ok(AsyncValue::Refreshing(Ok(11))));
         tick(&mut container);
         assert_eq!(container.read(&COUNTER), Ok(AsyncValue::Data(100)));
     }

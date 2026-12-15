@@ -1,17 +1,21 @@
 mod actor;
 mod bus;
 mod command;
+mod consumer;
 mod driver;
 mod handle;
 mod response;
+mod runtime_ref;
 mod subscription;
 
 pub use bus::StateBus;
+pub use consumer::Consumer;
 pub use driver::RuntimeConfig;
 pub use handle::StateHandle;
+pub use runtime_ref::RuntimeRef;
 pub use subscription::StateSubscription;
 
-#[cfg(all(test, feature = "embassy"))]
+#[cfg(test)]
 mod type_tests {
     use super::{StateBus, StateHandle, StateSubscription};
 
