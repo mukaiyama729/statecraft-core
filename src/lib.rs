@@ -11,9 +11,12 @@ pub mod async_runtime;
 pub mod container;
 mod dependency;
 pub(crate) mod element;
+pub mod lifecycle;
 pub mod notifier;
 pub mod provider;
 pub mod reference;
+#[cfg(feature = "embassy")]
+pub mod runtime;
 mod schedular;
 pub mod subscription;
 

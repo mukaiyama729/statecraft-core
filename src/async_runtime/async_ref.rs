@@ -2,15 +2,17 @@ use alloc::{boxed::Box, collections::VecDeque, rc::Rc};
 use core::{cell::RefCell, future::poll_fn, task::Poll};
 
 use crate::{
+    async_runtime::AsyncValue,
     container::provider_container::{ContainerError, ProviderContainer},
-    provider::{ProviderId, ReadableProvider},
+    lifecycle::KeepAliveLink,
+    provider::{Family, ProviderId, ReadableProvider},
 };
 
 // 返す状態の型はクロージャの中だけで扱う。異なる型の要求も同じ受信箱に入る。
 pub(crate) type Request = Box<dyn FnOnce(&mut ProviderContainer, ProviderId, u64)>;
 pub(crate) type Inbox = Rc<RefCell<VecDeque<Request>>>;
 
-/// 非同期 Provider が `await` をまたいで利用できる読み取り窓口。
+/// 非同期 Provider が `await` をまたいで状態や Lifecycle にアクセスする窓口。
 ///
 /// Container への借用を持たず、生成元の Future または Stream の中で使う。
 /// 非同期 Provider を読み取ると、その時点の `AsyncValue` が返る。
@@ -49,6 +51,106 @@ impl AsyncRef {
         self.request(provider, true).await
     }
 
+    /// Wait for the watched async provider to finish successfully or with an error.
+    ///
+    /// If the provider is still loading, this build remains pending. A change to the
+    /// watched provider invalidates the current generation, causing this build to be
+    /// dropped and started again with the latest state. This follows the runtime's
+    /// restart-on-dependency-change model; it does not pin one future generation.
+    pub async fn watch_data<P, T, E>(
+        &self,
+        provider: &'static P,
+    ) -> Result<Result<T, E>, ContainerError>
+    where
+        P: ReadableProvider<State = AsyncValue<T, E>>,
+        T: Clone,
+        E: Clone,
+    {
+        match self.watch(provider).await? {
+            AsyncValue::Data(value) => Ok(Ok(value)),
+            AsyncValue::Error(error) => Ok(Err(error)),
+            AsyncValue::Loading | AsyncValue::Refreshing(_) | AsyncValue::Reloading(_) => {
+                core::future::pending().await
+            }
+        }
+    }
+
+    /// 指定した引数の Family メンバーの状態を一度だけ読み取る。
+    pub async fn read_family<A, T>(
+        &self,
+        family: &'static Family<A, T>,
+        argument: A,
+    ) -> Result<T, ContainerError>
+    where
+        A: Ord + Clone + 'static,
+        T: Clone + PartialEq + 'static,
+    {
+        self.request_op(move |container, owner, generation| {
+            container.async_family_read(owner, generation, family, &argument, false)
+        })
+        .await
+    }
+
+    /// 指定した引数の Family メンバーの状態を読み取り、依存関係を登録する。
+    pub async fn watch_family<A, T>(
+        &self,
+        family: &'static Family<A, T>,
+        argument: A,
+    ) -> Result<T, ContainerError>
+    where
+        A: Ord + Clone + 'static,
+        T: Clone + PartialEq + 'static,
+    {
+        self.request_op(move |container, owner, generation| {
+            container.async_family_read(owner, generation, family, &argument, true)
+        })
+        .await
+    }
+
+    /// 要求が処理された時点から、この build の終了時のコールバックを有効にする。
+    pub async fn on_dispose(
+        &self,
+        callback: impl FnOnce() + 'static,
+    ) -> Result<(), ContainerError> {
+        self.request_op(move |container, id, generation| {
+            container
+                .async_scope_mut(id, generation)?
+                .on_dispose(callback);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Active から Inactive に遷移したときのコールバックを登録する。
+    pub async fn on_cancel(&self, callback: impl FnMut() + 'static) -> Result<(), ContainerError> {
+        self.request_op(move |container, id, generation| {
+            container
+                .async_scope_mut(id, generation)?
+                .on_cancel(callback);
+            Ok(())
+        })
+        .await
+    }
+
+    /// 一度 Inactive になった Provider が再び Active になったときのコールバックを登録する。
+    pub async fn on_resume(&self, callback: impl FnMut() + 'static) -> Result<(), ContainerError> {
+        self.request_op(move |container, id, generation| {
+            container
+                .async_scope_mut(id, generation)?
+                .on_resume(callback);
+            Ok(())
+        })
+        .await
+    }
+
+    /// この build の自動破棄を一時的に防ぐハンドルを取得する。
+    pub async fn keep_alive(&self) -> Result<KeepAliveLink, ContainerError> {
+        self.request_op(|container, id, generation| {
+            Ok(container.async_scope_mut(id, generation)?.keep_alive())
+        })
+        .await
+    }
+
     async fn request<P>(
         &self,
         provider: &'static P,
@@ -58,15 +160,25 @@ impl AsyncRef {
         P: ReadableProvider,
         P::State: Clone,
     {
+        self.request_op(move |container, owner, generation| {
+            container.async_read(owner, generation, provider, watch)
+        })
+        .await
+    }
+
+    async fn request_op<R: 'static>(
+        &self,
+        operation: impl FnOnce(&mut ProviderContainer, ProviderId, u64) -> Result<R, ContainerError>
+        + 'static,
+    ) -> Result<R, ContainerError> {
         let response = Rc::new(RefCell::new(None));
         let sender = Rc::downgrade(&response);
         self.inbox
             .borrow_mut()
             .push_back(Box::new(move |container, owner, generation| {
-                // 別の処理が先に完了して待ち手が破棄された場合、不要な watch を残さない。
+                // 待ち手が破棄された場合、要求の副作用を残さない。
                 if let Some(sender) = sender.upgrade() {
-                    let result = container.async_read(owner, generation, provider, watch);
-                    *sender.borrow_mut() = Some(result);
+                    *sender.borrow_mut() = Some(operation(container, owner, generation));
                 }
             }));
 

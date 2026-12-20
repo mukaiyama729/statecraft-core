@@ -10,7 +10,7 @@ use futures_core::Stream;
 use statecraft_core::{
     async_runtime::{
         AsyncRef, AsyncSource,
-        AsyncValue::{Data, Error, Loading},
+        AsyncValue::{Data, Error, Loading, Refreshing, Reloading},
     },
     container::{ContainerError, ProviderContainer},
     notifier::AsyncNotifier,
@@ -219,8 +219,8 @@ fn async_watch_rejects_a_cycle_through_a_cached_provider() -> Result<(), Contain
 }
 
 #[test]
-fn read_ref_supports_non_clone_data_and_errors() -> Result<(), ContainerError> {
-    #[derive(Debug, PartialEq)]
+fn read_ref_supports_cloneable_data_and_errors() -> Result<(), ContainerError> {
+    #[derive(Debug, Clone, PartialEq)]
     struct Sample(u32);
     static SAMPLE: FutureProvider<Sample, Sample> =
         FutureProvider::new("sample", |_| Box::pin(async { Ok(Sample(1)) }));
@@ -228,6 +228,89 @@ fn read_ref_supports_non_clone_data_and_errors() -> Result<(), ContainerError> {
     assert_eq!(container.read_ref(&SAMPLE)?, &Loading);
     tick(&mut container);
     assert_eq!(container.read_ref(&SAMPLE)?, &Data(Sample(1)));
+    Ok(())
+}
+
+#[test]
+fn future_invalidation_preserves_previous_result_as_refreshing() -> Result<(), ContainerError> {
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    static SOURCE: FutureProvider<u32, u32> = FutureProvider::new("refreshing", |_| {
+        let value = CALLS.fetch_add(1, Relaxed) + 1;
+        Box::pin(async move { if value == 3 { Err(500) } else { Ok(value * 10) } })
+    });
+
+    let mut container = ProviderContainer::new();
+    assert_eq!(container.read(&SOURCE)?, Loading);
+    tick(&mut container);
+    assert_eq!(container.read(&SOURCE)?, Data(10));
+
+    assert!(container.invalidate(&SOURCE));
+    assert_eq!(container.read(&SOURCE)?, Refreshing(Ok(10)));
+    tick(&mut container);
+    assert_eq!(container.read(&SOURCE)?, Data(20));
+
+    assert!(container.invalidate(&SOURCE));
+    assert_eq!(container.read(&SOURCE)?, Refreshing(Ok(20)));
+    tick(&mut container);
+    assert_eq!(container.read(&SOURCE)?, Error(500));
+    Ok(())
+}
+
+#[test]
+fn dependency_change_reloads_an_async_provider() -> Result<(), ContainerError> {
+    static RAW: AtomicU32 = AtomicU32::new(1);
+    static INPUT: Provider<u32> = Provider::new("reload_input", |_| RAW.load(Relaxed));
+    static DERIVED: FutureProvider<u32, ContainerError> = FutureProvider::new("reloading", |r| {
+        Box::pin(async move { Ok(r.watch(&INPUT).await? * 10) })
+    });
+
+    let mut container = ProviderContainer::new();
+    assert_eq!(container.read(&DERIVED)?, Loading);
+    for _ in 0..3 {
+        tick(&mut container);
+    }
+    assert_eq!(container.read(&DERIVED)?, Data(10));
+
+    RAW.store(2, Relaxed);
+    assert!(container.invalidate(&INPUT));
+    assert_eq!(container.read(&DERIVED)?, Reloading(Ok(10)));
+    for _ in 0..3 {
+        tick(&mut container);
+    }
+    assert_eq!(container.read(&DERIVED)?, Data(20));
+    Ok(())
+}
+
+#[test]
+fn watch_data_waits_for_the_current_dependency_and_restarts_on_change() -> Result<(), ContainerError>
+{
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    static SOURCE: FutureProvider<u32, ContainerError> =
+        FutureProvider::new("future_source", |_| {
+            let value = CALLS.fetch_add(1, Relaxed) + 1;
+            Box::pin(async move { Ok(value) })
+        });
+    static DERIVED: FutureProvider<u32, ContainerError> =
+        FutureProvider::new("future_derived", |r| {
+            Box::pin(async move {
+                let value = r.watch_data(&SOURCE).await??;
+                Ok(value * 10)
+            })
+        });
+
+    let mut container = ProviderContainer::new();
+    assert_eq!(container.read(&DERIVED)?, Loading);
+    for _ in 0..8 {
+        tick(&mut container);
+    }
+    assert_eq!(container.read(&DERIVED)?, Data(10));
+
+    assert!(container.invalidate(&SOURCE));
+    assert_eq!(container.read(&DERIVED)?, Reloading(Ok(10)));
+    for _ in 0..8 {
+        tick(&mut container);
+    }
+    assert_eq!(container.read(&DERIVED)?, Data(20));
     Ok(())
 }
 

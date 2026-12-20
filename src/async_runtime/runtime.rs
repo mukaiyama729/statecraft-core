@@ -6,7 +6,7 @@ use crate::{
     schedular::task::{FlushReport, RefreshFailure},
 };
 
-use super::AsyncJob;
+use super::{AsyncJob, Inbox};
 
 /// `ProviderContainer::poll_async` を一巡した結果。
 #[derive(Debug, Default)]
@@ -24,6 +24,8 @@ pub(crate) struct AsyncRuntime {
     // 完了後も依存先の変更で再起動できるよう、現世代は Job と別に保持する。
     generations: BTreeMap<ProviderId, u64>,
     jobs: BTreeMap<ProviderId, AsyncJob>,
+    // Runtime Driver が新規 Job を同じ起床内に処理し切れなかったことを検知する。
+    new_job_pending: bool,
 }
 
 impl AsyncRuntime {
@@ -32,6 +34,7 @@ impl AsyncRuntime {
             next_generation: 0,
             generations: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            new_job_pending: false,
         }
     }
 
@@ -47,6 +50,16 @@ impl AsyncRuntime {
         self.generations.insert(id, job.generation);
         // 同じ Provider の古い Future / Stream は置き換え時に Drop される。
         self.jobs.insert(id, job);
+        self.new_job_pending = true;
+    }
+
+    pub(crate) fn take_new_job_pending(&mut self) -> bool {
+        core::mem::take(&mut self.new_job_pending)
+    }
+
+    pub(crate) fn job_info(&self, id: ProviderId) -> Option<(u64, Inbox)> {
+        let job = self.jobs.get(&id)?;
+        Some((job.generation, job.inbox.clone()))
     }
 
     pub(crate) fn is_current(&self, id: ProviderId, generation: u64) -> bool {
@@ -59,6 +72,16 @@ impl AsyncRuntime {
 
     pub(crate) fn job_ids(&self) -> Vec<ProviderId> {
         self.jobs.keys().copied().collect()
+    }
+
+    pub(crate) fn job(&self, id: ProviderId) -> Option<&AsyncJob> {
+        self.jobs.get(&id)
+    }
+
+    pub(crate) fn confirm_dependency(&mut self, id: ProviderId, dependency: ProviderId) {
+        if let Some(job) = self.jobs.get_mut(&id) {
+            job.restart_dependencies.remove(&dependency);
+        }
     }
 
     pub(crate) fn take_job(&mut self, id: ProviderId) -> Option<AsyncJob> {
@@ -90,6 +113,7 @@ impl AsyncRuntime {
     pub(crate) fn clear(&mut self) {
         self.jobs.clear();
         self.generations.clear();
+        self.new_job_pending = false;
         // 同じ Provider が再登録されても世代番号を再利用しない。
     }
 }

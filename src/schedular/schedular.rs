@@ -3,6 +3,7 @@ use crate::provider::base::ProviderId;
 use super::queue::RefreshQueue;
 use super::task::RefreshTask;
 
+/// Deduplicates refresh work and selects pending providers fairly across flushes.
 pub(crate) struct Scheduler {
     refresh_queue: RefreshQueue,
 }
@@ -19,6 +20,7 @@ impl Scheduler {
     }
 
     pub(crate) fn next_refresh(&mut self) -> Option<RefreshTask> {
+        // RefreshQueue advances its ProviderId cursor on every pop.
         self.refresh_queue.pop()
     }
 
@@ -35,6 +37,7 @@ impl Scheduler {
     }
 
     pub(crate) fn clear(&mut self) {
+        // This also resets the queue's round-robin cursor.
         self.refresh_queue.clear();
     }
 }

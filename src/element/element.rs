@@ -42,8 +42,12 @@ impl<T: 'static> ProviderElement<T> {
     where
         P: ProviderBase<State = T>,
     {
+        Self::from_id(provider.id(), should_notify)
+    }
+
+    pub(crate) fn from_id(id: ProviderId, should_notify: fn(&T, &T) -> bool) -> Self {
         Self {
-            provider_id: provider.id(),
+            provider_id: id,
             value: None,
             dirty: false,
             should_notify,

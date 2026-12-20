@@ -9,9 +9,10 @@ use crate::{
     },
     dependency::edge::DependencyEdge,
     element::{AsyncNotifierElement, ProviderElement},
+    lifecycle::LifecycleScope,
     notifier::{AsyncNotifier, AsyncNotifierContext},
     provider::{
-        AsyncNotifierProvider, FutureProvider, ProviderBase, ProviderId, ReadableProvider,
+        AsyncNotifierProvider, Family, FutureProvider, ProviderBase, ProviderId, ReadableProvider,
         StreamProvider,
     },
     reference::build_context::BuildFrame,
@@ -22,7 +23,7 @@ use super::{ContainerError, ProviderContainer, ProviderPointer};
 
 // mount は定義、状態の保存先、再計算関数を結び付ける。再読込で Job を増やさない。
 impl ProviderContainer {
-    pub(crate) fn mount_future<T: PartialEq + 'static, E: PartialEq + 'static>(
+    pub(crate) fn mount_future<T: Clone + PartialEq + 'static, E: Clone + PartialEq + 'static>(
         &mut self,
         provider: &'static FutureProvider<T, E>,
     ) {
@@ -35,7 +36,7 @@ impl ProviderContainer {
         });
     }
 
-    pub(crate) fn mount_stream<T: PartialEq + 'static, E: PartialEq + 'static>(
+    pub(crate) fn mount_stream<T: Clone + PartialEq + 'static, E: Clone + PartialEq + 'static>(
         &mut self,
         provider: &'static StreamProvider<T, E>,
     ) {
@@ -72,7 +73,7 @@ impl ProviderContainer {
             .ok_or(ContainerError::TypeMismatch)
     }
 
-    fn rebuild_future<T: PartialEq + 'static, E: PartialEq + 'static>(
+    fn rebuild_future<T: Clone + PartialEq + 'static, E: Clone + PartialEq + 'static>(
         &mut self,
         id: ProviderId,
         _frame: &BuildFrame<'_>,
@@ -82,7 +83,7 @@ impl ProviderContainer {
         self.start_async(id, inbox, AsyncSource::Future(provider.create(ref_)), true)
     }
 
-    fn rebuild_stream<T: PartialEq + 'static, E: PartialEq + 'static>(
+    fn rebuild_stream<T: Clone + PartialEq + 'static, E: Clone + PartialEq + 'static>(
         &mut self,
         id: ProviderId,
         _frame: &BuildFrame<'_>,
@@ -119,7 +120,7 @@ impl ProviderContainer {
         self.start_async(id, inbox, source, true)
     }
 
-    fn start_async<T: 'static, E: 'static>(
+    fn start_async<T: Clone + 'static, E: Clone + 'static>(
         &mut self,
         id: ProviderId,
         inbox: Inbox,
@@ -127,12 +128,49 @@ impl ProviderContainer {
         reset_dependencies: bool,
     ) -> Result<(), ContainerError> {
         let generation = self.async_runtime.allocate_generation()?;
-        let job = AsyncJob::new(generation, inbox, source);
+        let mut job = AsyncJob::new(generation, inbox, source);
+
+        // Preserve the last settled value while reloading. An explicit invalidate
+        // is distinct from a dependency-triggered rebuild so consumers can show
+        // a refresh indicator without discarding the previous result.
+        let previous = self
+            .cached_state::<AsyncValue<T, E>>(id)
+            .ok()
+            .and_then(AsyncValue::last_result)
+            .map(|result| result.map(Clone::clone).map_err(Clone::clone));
+        let manual_refresh = self.async_refresh_requested.contains(&id) || !reset_dependencies;
+        let next = match previous {
+            Some(previous) if manual_refresh => AsyncValue::Refreshing(previous),
+            Some(previous) => AsyncValue::Reloading(previous),
+            None => AsyncValue::Loading,
+        };
+
+        if reset_dependencies {
+            // 次の watch より先に flush しても、直前の依存先を再利用できるようにする。
+            // item を返した Stream が再 build するときは、実際に watch した依存先を引き継ぐ。
+            if let Some(mut previous_job) = self
+                .async_runtime
+                .take_job(id)
+                .filter(|job| !job.has_yielded_item)
+            {
+                job.restart_dependencies = core::mem::take(&mut previous_job.restart_dependencies);
+            }
+            job.restart_dependencies
+                .extend(self.dependency_graph.dependencies_of(id));
+        }
+
+        // 古い Job が使うリソースは、Job 自体を停止してから Scope で解放する。
+        self.async_runtime.remove(id);
+        if reset_dependencies || self.lifecycle.scope_mut(id).is_none() {
+            self.lifecycle.end_scope(id);
+            self.lifecycle.install_scope(id, LifecycleScope::new());
+        }
 
         // build は watch を一から集め直す。追加操作は既存の watch を引き継ぐ。
         let dependencies = reset_dependencies.then(Default::default);
-        self.commit_value(id, AsyncValue::<T, E>::Loading, dependencies)?;
+        self.commit_value(id, next, dependencies)?;
         self.async_runtime.install(id, job);
+        self.async_refresh_requested.remove(&id);
         Ok(())
     }
 }
@@ -150,21 +188,53 @@ impl ProviderContainer {
         P: ReadableProvider,
         P::State: Clone,
     {
-        if !self.async_runtime.is_current(owner, generation) {
-            return Err(ContainerError::StaleGeneration(owner));
-        }
-        let dependency = provider.id();
+        self.async_read_dependency(
+            owner,
+            generation,
+            provider.id(),
+            watch,
+            |container, frame| container.read_with_parent(provider, frame),
+        )
+    }
+
+    pub(crate) fn async_family_read<A, T>(
+        &mut self,
+        owner: ProviderId,
+        generation: u64,
+        family: &'static Family<A, T>,
+        argument: &A,
+        watch: bool,
+    ) -> Result<T, ContainerError>
+    where
+        A: Ord + Clone + 'static,
+        T: Clone + PartialEq + 'static,
+    {
+        self.check_async_generation(owner, generation)?;
+        let dependency = self.mount_family(family, argument)?;
+        self.async_read_dependency(owner, generation, dependency, watch, |container, frame| {
+            container.ensure_by_id(dependency, Some(frame))?;
+            container.cached_state::<T>(dependency).cloned()
+        })
+    }
+
+    fn async_read_dependency<T>(
+        &mut self,
+        owner: ProviderId,
+        generation: u64,
+        dependency: ProviderId,
+        watch: bool,
+        read: impl FnOnce(&mut Self, &BuildFrame<'_>) -> Result<T, ContainerError>,
+    ) -> Result<T, ContainerError> {
+        self.check_async_generation(owner, generation)?;
         if owner == dependency || (watch && self.dependency_graph.reaches(dependency, owner)) {
             return Err(ContainerError::CircularDependency(owner));
         }
 
         let frame = BuildFrame::new(owner, None);
-        let value = self.read_with_parent(provider, &frame)?;
+        let value = read(self, &frame)?;
 
         // 読み取り中の再計算で世代や依存関係が変わる場合がある。
-        if !self.async_runtime.is_current(owner, generation) {
-            return Err(ContainerError::StaleGeneration(owner));
-        }
+        self.check_async_generation(owner, generation)?;
         if watch {
             if self.dependency_graph.reaches(dependency, owner) {
                 return Err(ContainerError::CircularDependency(owner));
@@ -172,8 +242,32 @@ impl ProviderContainer {
             // 次の await で停止している間も、この値の変更で再起動できるようにする。
             self.dependency_graph
                 .add_edge(DependencyEdge::new(owner, dependency));
+            self.async_runtime.confirm_dependency(owner, dependency);
         }
         Ok(value)
+    }
+
+    pub(crate) fn async_scope_mut(
+        &mut self,
+        id: ProviderId,
+        generation: u64,
+    ) -> Result<&mut LifecycleScope, ContainerError> {
+        self.check_async_generation(id, generation)?;
+        self.lifecycle
+            .scope_mut(id)
+            .ok_or(ContainerError::MissingState)
+    }
+
+    fn check_async_generation(
+        &self,
+        id: ProviderId,
+        generation: u64,
+    ) -> Result<(), ContainerError> {
+        if self.async_runtime.is_current(id, generation) {
+            Ok(())
+        } else {
+            Err(ContainerError::StaleGeneration(id))
+        }
     }
 
     fn validate_async_job(
@@ -190,50 +284,45 @@ impl ProviderContainer {
     }
 
     // 要求を処理できたら、同じ一巡で Future に応答を渡す。
-    fn prepare_async_job(
-        &mut self,
-        id: ProviderId,
-        job: &AsyncJob,
-    ) -> Result<bool, ContainerError> {
-        if !self.validate_async_job(id, job.generation)? {
-            return Ok(false);
-        }
-        // 要求が Container を使う前に RefCell の可変借用を終了する。
-        let requests = core::mem::take(&mut *job.inbox.borrow_mut());
-        if requests.is_empty() {
-            return Ok(true);
-        }
-        for request in requests {
-            request(self, id, job.generation);
-        }
-        self.validate_async_job(id, job.generation)
-    }
-
     /// 再計算を flush し、登録済みの各 Future / Stream を最大 1 回 poll する。
     ///
     /// 初回は呼び出し側が駆動する。要求の処理や Stream の続きがあるときは
     /// 呼び出し側の Waker に次回の poll を依頼する。外部 I/O の待機中は
     /// Future / Stream 自身が wake する。失敗は戻り値の両方の報告を確認する。
+    ///
+    /// 再生成中は以前の依存先も自動破棄から保護する。watch を再登録すると
+    /// 通常の依存として保持される。終了しない Stream は、再登録前の依存先を
+    /// 次の再生成や Job の停止まで保持し続けることがある。
     pub fn poll_async(&mut self, cx: &mut Context<'_>) -> AsyncPollReport {
+        self.poll_async_with_budget(cx, usize::MAX)
+    }
+
+    /// Flush と非同期 Job を処理し、一回に再計算する予約数を制限する。
+    ///
+    /// Job は依存関係の検証と Mailbox の処理が終わるまで Runtime に残す。
+    /// これにより、検証で世代が変わったときも旧 Future を先に Drop してから
+    /// LifecycleScope を終了できる。
+    pub fn poll_async_with_budget(
+        &mut self,
+        cx: &mut Context<'_>,
+        refresh_budget: usize,
+    ) -> AsyncPollReport {
         let mut report = AsyncPollReport {
-            refresh: self.flush(),
+            refresh: self.flush_with_budget(refresh_budget),
             ..AsyncPollReport::default()
         };
         let mut should_wake = false;
 
         for id in self.async_runtime.job_ids() {
-            // Container 全体を使えるよう、処理中の Job は一時的に取り出す。
-            let Some(mut job) = self.async_runtime.take_job(id) else {
+            // Job 自体は take せず、Generation と Inbox だけを複製して検証する。
+            let Some((generation, inbox)) = self.async_runtime.job_info(id) else {
                 continue;
             };
-            let had_requests = !job.inbox.borrow().is_empty();
-            match self.prepare_async_job(id, &job) {
-                Ok(true) => {
-                    // 要求の処理中に別の Provider が初めて起動した場合も次の一巡が必要。
-                    should_wake |= had_requests;
-                }
+
+            match self.validate_async_job(id, generation) {
+                Ok(true) => {}
                 Ok(false) => {
-                    // 再計算で新しい Job が入った。取り出した古い Job はここで破棄。
+                    // 検証が Job を再生成した。新 Job を次の poll で開始する。
                     should_wake = true;
                     continue;
                 }
@@ -242,18 +331,45 @@ impl ProviderContainer {
                         provider_id: id,
                         error,
                     });
-                    self.async_runtime.put_back(id, job);
                     continue;
                 }
             }
 
+            // Mailbox の borrow は要求を実行する前に解放する。要求処理で
+            // Job が再生成されても、旧 Inbox の残りを捨てず stale generation
+            // の応答を完了させる（各 request が世代検査を行う）。
+            let requests = core::mem::take(&mut *inbox.borrow_mut());
+            let had_requests = !requests.is_empty();
+            for request in requests {
+                request(self, id, generation);
+            }
+
+            match self.validate_async_job(id, generation) {
+                Ok(true) => {}
+                Ok(false) => {
+                    should_wake = true;
+                    continue;
+                }
+                Err(error) => {
+                    report.failures.push(RefreshFailure {
+                        provider_id: id,
+                        error,
+                    });
+                    continue;
+                }
+            }
+
+            // Job 情報の参照を確認し、両方の検証後にはじめて取り出す。
+            let Some(mut job) = self.async_runtime.take_job(id) else {
+                continue;
+            };
             match job.poll(cx) {
                 JobEvent::Pending => {
                     should_wake |= !job.inbox.borrow().is_empty();
                     self.async_runtime.put_back(id, job);
                 }
                 JobEvent::Value { commit, finished } => {
-                    if !self.async_runtime.is_current(id, job.generation) {
+                    if !self.async_runtime.is_current(id, generation) {
                         should_wake = true;
                         continue;
                     }
@@ -263,24 +379,32 @@ impl ProviderContainer {
                             error,
                         });
                     } else {
-                        // flush で別の Provider が失敗していても、今回の通知先は次に処理する。
+                        // 別の Provider の refresh が失敗していても、今回の
+                        // commit で予約された依存者は次に処理する。
                         should_wake |= self.has_pending_refreshes();
                     }
                     if !finished {
                         // Stream の Err も 1 件の値。次回も poll_next を呼ぶ。
+                        job.has_yielded_item = true;
                         self.async_runtime.put_back(id, job);
                         should_wake = true;
                     }
                 }
                 JobEvent::Finished => {} // Stream 終了後も Element の最後の値を残す。
             }
+
+            // 応答を受け取った AsyncRef の Future を同じ起床中に再開する。
+            should_wake |= had_requests;
         }
 
+        report.refresh.disposed += self.flush_disposals();
+        report.refresh.pending = self.pending_refresh_count();
         report.live_jobs = self.live_async_jobs();
+        let new_jobs = self.async_runtime.take_new_job_pending();
         let retry_refresh = self.has_pending_refreshes()
             && report.refresh.is_success()
             && report.failures.is_empty();
-        if should_wake || retry_refresh {
+        if should_wake || new_jobs || retry_refresh {
             cx.waker().wake_by_ref();
         }
         report
@@ -306,8 +430,8 @@ impl ProviderContainer {
             &mut AsyncNotifierContext<'_, N::State, N::Error>,
         ) -> Result<R, ContainerError>,
     {
-        self.ensure_initialized(provider, None)?;
-        let id = provider.id();
+        let id = self.mount_readable(provider);
+        self.ensure_at_read_boundary(id)?;
         let mut notifier = self
             .async_notifier_element_mut::<N>(id)?
             .notifier
@@ -352,7 +476,7 @@ impl ProviderContainer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::Provider;
+    use crate::{async_runtime::BoxFuture, provider::Provider};
     use alloc::boxed::Box;
     use core::{
         future::poll_fn,
@@ -487,6 +611,161 @@ mod tests {
     }
 
     #[test]
+    fn drops_old_job_before_its_scope_during_poll() {
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        static DROP_ORDER: AtomicUsize = AtomicUsize::new(0);
+        struct DropProbe;
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                assert_eq!(DROP_ORDER.fetch_add(1, Relaxed), 0);
+            }
+        }
+
+        // ID の順番を固定し、同じ poll で依存先を先に進める。
+        static PROVIDERS: [FutureProvider<u32, ContainerError>; 2] = [
+            FutureProvider::new("source", |_| {
+                Box::pin(poll_fn(|_| {
+                    if RELEASE.load(Relaxed) {
+                        Poll::Ready(Ok(1))
+                    } else {
+                        Poll::Pending
+                    }
+                }))
+            }),
+            FutureProvider::new("dependent", |r| {
+                Box::pin(async move {
+                    let _probe = DropProbe;
+                    r.on_dispose(|| assert_eq!(DROP_ORDER.fetch_add(1, Relaxed), 1))
+                        .await?;
+                    r.watch(&PROVIDERS[0]).await?;
+                    core::future::pending().await
+                })
+            }),
+        ];
+
+        let mut container = ProviderContainer::new();
+        container.read(&PROVIDERS[1]).unwrap();
+        drive(&mut container, 3);
+        assert_eq!(container.dependency_count(&PROVIDERS[1]), 1);
+
+        RELEASE.store(true, Relaxed);
+        tick(&mut container);
+        assert_eq!(DROP_ORDER.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn retains_auto_dispose_dependency_until_async_rebuild_yields() {
+        static BUILDS: AtomicUsize = AtomicUsize::new(0);
+        static USE_SOURCE: Provider<bool> = Provider::new("use_source", |_| true);
+        static SOURCE: FutureProvider<u32, ContainerError> = FutureProvider::new("source", |_| {
+            BUILDS.fetch_add(1, Relaxed);
+            Box::pin(async { Ok(21) })
+        })
+        .auto_dispose();
+        static DEPENDENT: FutureProvider<u32, ContainerError> =
+            FutureProvider::new("dependent", |r| {
+                Box::pin(async move {
+                    if r.watch(&USE_SOURCE).await? {
+                        match r.watch(&SOURCE).await? {
+                            AsyncValue::Data(value)
+                            | AsyncValue::Refreshing(Ok(value))
+                            | AsyncValue::Reloading(Ok(value)) => Ok(value * 2),
+                            AsyncValue::Refreshing(Err(error))
+                            | AsyncValue::Reloading(Err(error)) => Err(error),
+                            AsyncValue::Loading => Ok(0),
+                            AsyncValue::Error(error) => Err(error),
+                        }
+                    } else {
+                        Ok(1)
+                    }
+                })
+            });
+
+        let mut container = ProviderContainer::new();
+        let _subscription = container.listen(&DEPENDENT, |_, _| {}).unwrap();
+        drive(&mut container, 8);
+
+        assert_eq!(container.read(&DEPENDENT), Ok(AsyncValue::Data(42)));
+        assert_eq!(BUILDS.load(Relaxed), 1);
+        assert!(container.is_active(&SOURCE));
+
+        container.override_with_value(&USE_SOURCE, false);
+        tick(&mut container);
+        assert!(container.exists(&SOURCE));
+        assert!(!container.is_active(&SOURCE));
+
+        tick(&mut container);
+        assert_eq!(container.read(&DEPENDENT), Ok(AsyncValue::Data(1)));
+        assert!(!container.exists(&SOURCE));
+    }
+
+    #[test]
+    fn retains_auto_dispose_dependency_until_stream_watches_after_initial_item() {
+        struct InitialItem {
+            emitted: bool,
+            later: Option<BoxFuture<u32, ContainerError>>,
+        }
+
+        impl Stream for InitialItem {
+            type Item = Result<u32, ContainerError>;
+
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                if !self.emitted {
+                    self.emitted = true;
+                    return Poll::Ready(Some(Ok(0)));
+                }
+                let Some(later) = &mut self.later else {
+                    return Poll::Pending;
+                };
+                match later.as_mut().poll(cx) {
+                    Poll::Ready(item) => {
+                        self.later = None;
+                        Poll::Ready(Some(item))
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+        }
+
+        static BUILDS: AtomicUsize = AtomicUsize::new(0);
+        static SOURCE: FutureProvider<u32, ContainerError> = FutureProvider::new("source", |_| {
+            BUILDS.fetch_add(1, Relaxed);
+            Box::pin(async { Ok(21) })
+        })
+        .auto_dispose();
+        static DEPENDENT: StreamProvider<u32, ContainerError> =
+            StreamProvider::new("dependent", |r| {
+                Box::pin(InitialItem {
+                    emitted: false,
+                    later: Some(Box::pin(async move {
+                        match r.watch(&SOURCE).await? {
+                            AsyncValue::Data(value)
+                            | AsyncValue::Refreshing(Ok(value))
+                            | AsyncValue::Reloading(Ok(value)) => Ok(value * 2),
+                            AsyncValue::Refreshing(Err(error))
+                            | AsyncValue::Reloading(Err(error)) => Err(error),
+                            AsyncValue::Loading => Ok(0),
+                            AsyncValue::Error(error) => Err(error),
+                        }
+                    })),
+                })
+            });
+
+        let mut container = ProviderContainer::new();
+        let _subscription = container.listen(&DEPENDENT, |_, _| {}).unwrap();
+        drive(&mut container, 12);
+
+        assert_eq!(container.read(&DEPENDENT), Ok(AsyncValue::Data(42)));
+        assert_eq!(BUILDS.load(Relaxed), 1);
+        assert!(container.is_active(&SOURCE));
+        let job = container.async_runtime.job(DEPENDENT.id()).unwrap();
+        assert!(job.restart_dependencies.is_empty());
+    }
+
+    #[test]
     fn stale_request_cannot_mount_a_dependency_after_restart() {
         static OWNER: FutureProvider<u32, ()> =
             FutureProvider::new("owner", |_| Box::pin(core::future::pending()));
@@ -566,7 +845,7 @@ mod tests {
                 AsyncSource::Future(Box::pin(async { Ok(100) }))
             })
             .unwrap();
-        assert_eq!(container.read(&COUNTER), Ok(AsyncValue::Loading));
+        assert_eq!(container.read(&COUNTER), Ok(AsyncValue::Refreshing(Ok(11))));
         tick(&mut container);
         assert_eq!(container.read(&COUNTER), Ok(AsyncValue::Data(100)));
     }

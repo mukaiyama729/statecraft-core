@@ -1,4 +1,4 @@
-use alloc::boxed::Box;
+use alloc::{boxed::Box, collections::BTreeSet};
 use core::{
     future::Future,
     pin::Pin,
@@ -37,6 +37,9 @@ pub(crate) enum JobEvent {
 pub(crate) struct AsyncJob {
     pub(crate) generation: u64,
     pub(crate) inbox: Inbox,
+    // 再 build 中に watch が再登録されるまで、以前の依存先を自動破棄から保護する。
+    pub(crate) restart_dependencies: BTreeSet<ProviderId>,
+    pub(crate) has_yielded_item: bool,
     poller: Box<dyn FnMut(&mut Context<'_>) -> JobEvent>,
 }
 
@@ -72,6 +75,8 @@ impl AsyncJob {
         Self {
             generation,
             inbox,
+            restart_dependencies: BTreeSet::new(),
+            has_yielded_item: false,
             poller,
         }
     }

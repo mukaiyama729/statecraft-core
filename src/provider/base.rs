@@ -1,9 +1,16 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ProviderId(usize);
+pub enum ProviderId {
+    Static(usize),
+    /// A member ID local to the container that assigned it.
+    Family(u64),
+}
 
 impl ProviderId {
-    pub fn as_usize(self) -> usize {
-        self.0
+    pub fn static_address(self) -> Option<usize> {
+        match self {
+            Self::Static(address) => Some(address),
+            Self::Family(_) => None,
+        }
     }
 }
 
@@ -26,7 +33,7 @@ impl ProviderMeta {
     }
 
     pub fn id(&'static self) -> ProviderId {
-        ProviderId(self as *const Self as usize)
+        ProviderId::Static(self as *const Self as usize)
     }
 
     pub fn name(&self) -> &'static str {

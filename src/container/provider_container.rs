@@ -1,12 +1,18 @@
-use alloc::collections::BTreeSet;
+use alloc::{boxed::Box, collections::BTreeSet, vec::Vec};
+use core::any::Any;
 
 use crate::{
     async_runtime::AsyncRuntime,
     container::{pointer::ProviderPointer, pointer_manager::ProviderPointerManager},
     dependency::DependencyGraph,
-    element::element::{ElementStatus, UpdateKind},
+    element::{
+        ProviderElement,
+        element::{ElementStatus, UpdateKind},
+    },
+    lifecycle::{DisposeQueue, LifecycleScope, LifecycleStore, ProviderObserver},
     notifier::{notifier::Notifier, notifier_context::NotifierContext},
     provider::{
+        FamilyRegistry, OverrideRegistry, SelectProvider,
         base::{ProviderBase, ProviderId},
         functional::Provider,
         notifier_provider::NotifierProvider,
@@ -25,6 +31,10 @@ use crate::{
 
 #[path = "async_support.rs"]
 mod async_support;
+#[path = "family_support.rs"]
+mod family_support;
+#[path = "lifecycle_support.rs"]
+mod lifecycle_support;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContainerError {
@@ -35,6 +45,18 @@ pub enum ContainerError {
     NotifierUnavailable,
     AsyncGenerationExhausted,
     StaleGeneration(ProviderId),
+    FamilyIdExhausted,
+}
+
+/// Controls which mounted providers are eagerly scheduled after an invalidation.
+///
+/// `Observed` keeps the default lazy behavior: only providers with listeners or
+/// active async jobs are eagerly refreshed. `AllMounted` schedules every
+/// mounted provider affected by a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshPolicy {
+    Observed,
+    AllMounted,
 }
 
 pub struct ProviderContainer {
@@ -44,6 +66,13 @@ pub struct ProviderContainer {
     maybe_dirty: BTreeSet<ProviderId>,
     scheduler: Scheduler,
     async_runtime: AsyncRuntime,
+    async_refresh_requested: BTreeSet<ProviderId>,
+    lifecycle: LifecycleStore,
+    dispose_queue: DisposeQueue,
+    families: FamilyRegistry,
+    overrides: OverrideRegistry,
+    observers: Vec<Box<dyn ProviderObserver>>,
+    refresh_policy: RefreshPolicy,
 }
 
 impl ProviderContainer {
@@ -55,6 +84,28 @@ impl ProviderContainer {
             maybe_dirty: BTreeSet::new(),
             scheduler: Scheduler::new(),
             async_runtime: AsyncRuntime::new(),
+            async_refresh_requested: BTreeSet::new(),
+            lifecycle: LifecycleStore::new(),
+            dispose_queue: DisposeQueue::new(),
+            families: FamilyRegistry::new(),
+            overrides: OverrideRegistry::new(),
+            observers: Vec::new(),
+            refresh_policy: RefreshPolicy::Observed,
+        }
+    }
+
+    /// Selects whether invalidation eagerly refreshes observed providers or all
+    /// mounted providers.
+    pub fn set_refresh_policy(&mut self, policy: RefreshPolicy) {
+        self.refresh_policy = policy;
+
+        for id in self.lifecycle.ids() {
+            let needs_refresh = !matches!(self.status_by_id(id), Ok(ElementStatus::Clean))
+                || self.maybe_dirty.contains(&id);
+
+            if needs_refresh {
+                self.schedule_if_listened(id);
+            }
         }
     }
 
@@ -62,7 +113,9 @@ impl ProviderContainer {
         &mut self,
         provider: &'static P,
     ) -> Result<&P::State, ContainerError> {
-        self.read_ref_with_parent(provider, None)
+        let id = self.mount_readable(provider);
+        self.ensure_at_read_boundary(id)?;
+        self.cached_state(id)
     }
 
     pub(crate) fn read_with_parent<P>(
@@ -74,17 +127,8 @@ impl ProviderContainer {
         P: ReadableProvider,
         P::State: Clone,
     {
-        self.read_ref_with_parent(provider, Some(parent)).cloned()
-    }
-
-    fn read_ref_with_parent<P: ReadableProvider>(
-        &mut self,
-        provider: &'static P,
-        parent: Option<&BuildFrame<'_>>,
-    ) -> Result<&P::State, ContainerError> {
-        self.ensure_initialized(provider, parent)?;
-
-        self.cached_state::<P::State>(provider.id())
+        self.ensure_initialized(provider, Some(parent))?;
+        self.cached_state::<P::State>(provider.id()).cloned()
     }
 
     pub(crate) fn cached_state<T: 'static>(&self, id: ProviderId) -> Result<&T, ContainerError> {
@@ -103,9 +147,25 @@ impl ProviderContainer {
         provider: &'static P,
         parent: Option<&BuildFrame<'_>>,
     ) -> Result<(), ContainerError> {
-        provider.mount(self);
+        let id = self.mount_readable(provider);
+        self.ensure_by_id(id, parent)
+    }
 
-        self.ensure_by_id(provider.id(), parent)
+    fn mount_readable<P: ReadableProvider>(&mut self, provider: &'static P) -> ProviderId {
+        let id = provider.id();
+        provider.mount(self);
+        self.lifecycle.register(id, provider.is_auto_dispose());
+        id
+    }
+
+    fn ensure_at_read_boundary(&mut self, id: ProviderId) -> Result<(), ContainerError> {
+        let may_rebuild =
+            self.status_by_id(id)? != ElementStatus::Clean || self.maybe_dirty.contains(&id);
+        let result = self.ensure_by_id(id, None);
+        if may_rebuild {
+            self.reconcile_lifecycle();
+        }
+        result
     }
 
     fn status_by_id(&self, id: ProviderId) -> Result<ElementStatus, ContainerError> {
@@ -117,6 +177,20 @@ impl ProviderContainer {
 
     // rebuild_existingもrebuild_notifierも必ずこのensure_by_idによって実行される
     fn ensure_by_id(
+        &mut self,
+        id: ProviderId,
+        parent: Option<&BuildFrame<'_>>,
+    ) -> Result<(), ContainerError> {
+        let result = self.ensure_by_id_inner(id, parent);
+        if let Err(error) = result {
+            for observer in &mut self.observers {
+                observer.did_fail(id, error);
+            }
+        }
+        result
+    }
+
+    fn ensure_by_id_inner(
         &mut self,
         id: ProviderId,
         parent: Option<&BuildFrame<'_>>,
@@ -190,6 +264,11 @@ impl ProviderContainer {
         };
         // provider pointerを用いてinvalidate
         pointer.invalidate();
+        // 完了済みの FutureProvider を明示的に再実行する場合も世代は残っている。
+        // 依存変更による無効化は mark_dependents_changed 経由なのでここには入らない。
+        if self.async_runtime.has_generation(id) {
+            self.async_refresh_requested.insert(id);
+        }
         // 購読中の Provider と、開始済みの非同期 Provider を再計算の対象にする。
         self.schedule_if_listened(id);
         // 下流では依存先の値が実際に変わるまで再計算を保留する。
@@ -210,10 +289,18 @@ impl ProviderContainer {
     }
 
     fn should_schedule(&self, id: ProviderId) -> bool {
-        // Future 完了後にも世代が残るので、購読者がいなくても依存先の変更を追える。
-        self.pointer_manager.contains(id)
-            && (self.subscription_store.listener_count(id) > 0
-                || self.async_runtime.has_generation(id))
+        if !self.pointer_manager.contains(id) {
+            return false;
+        }
+
+        match self.refresh_policy {
+            RefreshPolicy::AllMounted => true,
+            RefreshPolicy::Observed => {
+                // Future 完了後にも世代が残るので、購読者がいなくても依存先の変更を追える。
+                self.subscription_store.listener_count(id) > 0
+                    || self.async_runtime.has_generation(id)
+            }
+        }
     }
 
     fn schedule_if_listened(&mut self, id: ProviderId) {
@@ -282,6 +369,7 @@ impl ProviderContainer {
             self.schedule_if_listened(id);
         }
 
+        report.disposed = self.flush_disposals();
         report.pending = self.scheduler.pending_count();
 
         report
@@ -327,24 +415,97 @@ impl ProviderContainer {
         F: FnMut(Option<&P::State>, &P::State) + 'static,
     {
         self.ensure_initialized(provider, None)?;
+        self.register_listener(provider.id(), callback, fire_immediately)
+    }
 
+    fn register_listener<T, F>(
+        &mut self,
+        id: ProviderId,
+        callback: F,
+        fire_immediately: bool,
+    ) -> Result<Subscription, ContainerError>
+    where
+        T: 'static,
+        F: FnMut(Option<&T>, &T) + 'static,
+    {
         let initial = if fire_immediately {
             let pointer = self
                 .pointer_manager
-                .get(provider.id())
+                .get(id)
                 .ok_or(ContainerError::MissingState)?;
 
-            let element = pointer
-                .typed::<P::State>()
-                .ok_or(ContainerError::TypeMismatch)?;
+            let element = pointer.typed::<T>().ok_or(ContainerError::TypeMismatch)?;
 
             Some(element.read_cached().ok_or(ContainerError::MissingState)?)
         } else {
             None
         };
 
-        self.subscription_store
-            .register(provider.id(), callback, initial)
+        let subscription = self.subscription_store.register(id, callback, initial)?;
+        self.reconcile_lifecycle();
+        Ok(subscription)
+    }
+
+    /// 選択値が変化したときだけ購読者に通知する。
+    pub fn listen_select<P, U, S, F>(
+        &mut self,
+        provider: &'static P,
+        mut selector: S,
+        mut callback: F,
+        fire_immediately: bool,
+    ) -> Result<Subscription, ContainerError>
+    where
+        P: ReadableProvider,
+        U: PartialEq + 'static,
+        S: FnMut(&P::State) -> U + 'static,
+        F: FnMut(Option<&U>, &U) + 'static,
+    {
+        let mut previous = None;
+        self.listen_with_options(
+            provider,
+            move |_, state| {
+                let next = selector(state);
+                if previous.as_ref() != Some(&next) && (previous.is_some() || fire_immediately) {
+                    callback(previous.as_ref(), &next);
+                }
+                previous = Some(next);
+            },
+            true,
+        )
+    }
+
+    /// この Container 内で Provider の factory を差し替える。
+    pub fn override_with<T, F>(&mut self, provider: &'static Provider<T>, factory: F)
+    where
+        T: PartialEq + 'static,
+        F: for<'a> Fn(&mut Ref<'a>) -> Result<T, ContainerError> + 'static,
+    {
+        self.overrides.insert(provider.id(), factory);
+        self.invalidate(provider);
+    }
+
+    /// この Container 内で Provider が返す値を固定する。
+    pub fn override_with_value<T>(&mut self, provider: &'static Provider<T>, value: T)
+    where
+        T: Clone + PartialEq + 'static,
+    {
+        self.override_with(provider, move |_| Ok(value.clone()));
+    }
+
+    pub fn remove_override<T: 'static>(&mut self, provider: &'static Provider<T>) -> bool {
+        let removed = self.overrides.remove(provider.id());
+        if removed {
+            self.invalidate(provider);
+        }
+        removed
+    }
+
+    pub fn add_observer<O: ProviderObserver>(&mut self, observer: O) {
+        self.observers.push(Box::new(observer));
+    }
+
+    pub fn clear_observers(&mut self) {
+        self.observers.clear();
     }
 
     pub(crate) fn rebuild_existing<T: 'static>(
@@ -371,21 +532,38 @@ impl ProviderContainer {
                 .ok_or(ContainerError::TypeMismatch)?
         };
 
+        self.lifecycle.end_scope(id);
+        let override_factory = self.overrides.get::<T>(id);
+
         // Build
-        let (next, dependencies) = {
+        let (next, dependencies, scope) = {
             let context = BuildContext::new(self, frame);
 
             let mut ref_ = Ref::new(context);
 
-            let next = provider.create(&mut ref_)?;
+            let next = match override_factory {
+                Some(factory) => factory(&mut ref_)?,
+                None => provider.create(&mut ref_)?,
+            };
 
-            let dependencies = ref_.into_dependencies();
+            let (dependencies, scope) = ref_.into_parts();
 
-            (next, dependencies)
+            (next, dependencies, scope)
         };
 
-        // Commit / Propagate / Notify
-        self.commit_value(id, next, Some(dependencies))
+        self.commit_build(id, next, dependencies, scope)
+    }
+
+    fn commit_build<T: 'static>(
+        &mut self,
+        id: ProviderId,
+        next: T,
+        dependencies: BTreeSet<ProviderId>,
+        scope: LifecycleScope,
+    ) -> Result<(), ContainerError> {
+        self.commit_value(id, next, Some(dependencies))?;
+        self.lifecycle.install_scope(id, scope);
+        Ok(())
     }
 
     pub(crate) fn commit_value<T: 'static>(
@@ -427,23 +605,30 @@ impl ProviderContainer {
         // 現在の同期処理で最新化済み
         self.scheduler.cancel_refresh(id);
 
-        // ④ 実際に状態が変化した場合
+        match update.kind {
+            UpdateKind::Changed => self.mark_dependents_changed(id),
+            UpdateKind::Initialized => {}
+            UpdateKind::Unchanged => return Ok(()),
+        }
+
+        let pointer = self
+            .pointer_manager
+            .get(id)
+            .ok_or(ContainerError::MissingState)?;
+        let element = pointer.typed::<T>().ok_or(ContainerError::TypeMismatch)?;
+        let current = element.read_cached().ok_or(ContainerError::MissingState)?;
+        let previous = update.previous.as_ref();
+        let previous_any = previous.map(|value| value as &dyn Any);
+        for observer in &mut self.observers {
+            match update.kind {
+                UpdateKind::Initialized => observer.did_add(id, current),
+                UpdateKind::Changed => observer.did_update(id, previous_any, current),
+                UpdateKind::Unchanged => {}
+            }
+        }
+
         if update.kind == UpdateKind::Changed {
-            // 依存者の無効化・Schedulerへの登録
-            self.mark_dependents_changed(id);
-
-            // ⑤ 外部購読者へ通知
-            let pointer = self
-                .pointer_manager
-                .get(id)
-                .ok_or(ContainerError::MissingState)?;
-
-            let element = pointer.typed::<T>().ok_or(ContainerError::TypeMismatch)?;
-
-            let current = element.read_cached().ok_or(ContainerError::MissingState)?;
-
-            self.subscription_store
-                .notify(id, update.previous.as_ref(), current)?;
+            self.subscription_store.notify(id, previous, current)?;
         }
 
         Ok(())
@@ -514,6 +699,7 @@ impl ProviderContainer {
         // ② Take or Create
         // -------------------------
 
+        self.lifecycle.end_scope(id);
         let mut notifier = self
             .take_notifier::<N>(id)?
             .unwrap_or_else(|| provider.create_notifier());
@@ -522,16 +708,16 @@ impl ProviderContainer {
         // ③ Build
         // -------------------------
 
-        let (result, dependencies) = {
+        let (result, dependencies, scope) = {
             let context = BuildContext::new(self, frame);
 
             let mut ref_ = Ref::new(context);
 
             let result = notifier.build(&mut ref_);
 
-            let dependencies = ref_.into_dependencies();
+            let (dependencies, scope) = ref_.into_parts();
 
-            (result, dependencies)
+            (result, dependencies, scope)
         };
 
         // -------------------------
@@ -547,7 +733,7 @@ impl ProviderContainer {
         // ⑤ Commit
         // -------------------------
 
-        self.commit_value(id, next, Some(dependencies))
+        self.commit_build(id, next, dependencies, scope)
     }
 
     pub fn with_notifier<N, R, F>(
@@ -560,9 +746,8 @@ impl ProviderContainer {
         F: FnOnce(&mut N, &mut NotifierContext<'_, N::State>) -> Result<R, ContainerError>,
     {
         // ① 状態を初期化・最新化
-        self.ensure_initialized(provider, None)?;
-
-        let id = provider.id();
+        let id = self.mount_readable(provider);
+        self.ensure_at_read_boundary(id)?;
 
         // ② Notifierを一時的に取り出す
         let mut notifier = self
@@ -588,8 +773,11 @@ impl ProviderContainer {
 
         let removed = self.subscription_store.remove(subscription);
 
-        if removed && !self.should_schedule(id) {
-            self.scheduler.cancel_refresh(id);
+        if removed {
+            if !self.should_schedule(id) {
+                self.scheduler.cancel_refresh(id);
+            }
+            self.reconcile_lifecycle();
         }
 
         removed
@@ -634,8 +822,14 @@ impl ProviderContainer {
     }
 
     pub fn remove<P: ProviderBase>(&mut self, provider: &'static P) -> bool {
-        let id = provider.id();
+        let removed = self.remove_by_id(provider.id());
+        if removed {
+            self.reconcile_lifecycle();
+        }
+        removed
+    }
 
+    fn remove_by_id(&mut self, id: ProviderId) -> bool {
         if !self.pointer_manager.contains(id) {
             return false;
         }
@@ -644,6 +838,8 @@ impl ProviderContainer {
         self.mark_dependents_changed(id);
 
         self.async_runtime.remove(id);
+        self.async_refresh_requested.remove(&id);
+        self.lifecycle.remove(id);
 
         // 依存グラフから削除
         self.dependency_graph.remove_node(id);
@@ -653,16 +849,32 @@ impl ProviderContainer {
 
         // Schedulerから削除
         self.scheduler.cancel_refresh(id);
+        self.dispose_queue.remove(id);
 
         // 外部購読者を削除
         self.subscription_store.remove_provider(id);
 
-        // Elementを削除
-        self.pointer_manager.remove(id).is_some()
+        self.families.remove_member(id);
+        let removed = self.pointer_manager.remove(id).is_some();
+        if removed {
+            for observer in &mut self.observers {
+                observer.did_dispose(id);
+            }
+        }
+        removed
     }
 
+    /// 状態・依存関係・購読をすべて解放する。Override と Observer の登録は維持する。
     pub fn clear(&mut self) {
+        let ids = if self.observers.is_empty() {
+            Vec::new()
+        } else {
+            self.lifecycle.ids()
+        };
         self.async_runtime.clear();
+        self.async_refresh_requested.clear();
+        self.lifecycle.clear();
+        self.dispose_queue.clear();
         self.scheduler.clear();
 
         self.subscription_store.clear();
@@ -671,7 +883,14 @@ impl ProviderContainer {
 
         self.maybe_dirty.clear();
 
+        self.families.clear();
         self.pointer_manager.clear();
+
+        for id in ids {
+            for observer in &mut self.observers {
+                observer.did_dispose(id);
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -694,6 +913,45 @@ impl ProviderContainer {
         self.pointer_manager
             .upsert_with(provider.id(), || ProviderPointer::notifier(provider));
     }
+
+    pub(crate) fn mount_select<P, U>(&mut self, provider: &'static SelectProvider<P, U>)
+    where
+        P: ReadableProvider,
+        P::State: Clone,
+        U: PartialEq + 'static,
+    {
+        self.pointer_manager.upsert_with(provider.id(), || {
+            ProviderPointer::from_parts(
+                provider,
+                ProviderElement::new(provider),
+                Self::rebuild_select::<P, U>,
+            )
+        });
+    }
+
+    fn rebuild_select<P, U>(
+        &mut self,
+        id: ProviderId,
+        frame: &BuildFrame<'_>,
+    ) -> Result<(), ContainerError>
+    where
+        P: ReadableProvider,
+        P::State: Clone,
+        U: PartialEq + 'static,
+    {
+        let provider = self
+            .pointer_manager
+            .get(id)
+            .ok_or(ContainerError::MissingState)?
+            .definition::<SelectProvider<P, U>>()
+            .ok_or(ContainerError::TypeMismatch)?;
+
+        self.lifecycle.end_scope(id);
+        let mut ref_ = Ref::new(BuildContext::new(self, frame));
+        let next = provider.create(&mut ref_)?;
+        let (dependencies, scope) = ref_.into_parts();
+        self.commit_build(id, next, dependencies, scope)
+    }
 }
 
 impl Default for ProviderContainer {
@@ -701,3 +959,13 @@ impl Default for ProviderContainer {
         Self::new()
     }
 }
+
+impl Drop for ProviderContainer {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+#[cfg(test)]
+#[path = "lifecycle_tests.rs"]
+mod lifecycle_tests;

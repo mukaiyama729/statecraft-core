@@ -19,7 +19,7 @@ impl<N: AsyncNotifier> AsyncNotifierProvider<N> {
         }
     }
 
-    /// 自動破棄の設定を記録する。現時点では購読解除後も実行を継続する。
+    /// 利用されなくなったら、次の flush 境界で処理を停止し Notifier と状態を解放する。
     pub const fn auto_dispose(mut self) -> Self {
         self.meta = self.meta.with_auto_dispose(true);
         self

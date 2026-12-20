@@ -2,8 +2,8 @@ use crate::async_runtime::{AsyncRef, AsyncSource, AsyncValue};
 
 /// Future または Stream を生成し、その結果を状態として公開する Notifier。
 pub trait AsyncNotifier: 'static {
-    type State: PartialEq + 'static;
-    type Error: PartialEq + 'static;
+    type State: Clone + PartialEq + 'static;
+    type Error: Clone + PartialEq + 'static;
 
     /// 必要なデータを取り出して非同期処理に渡す。
     /// 戻り値が self を借用しないため、実行中も Notifier を操作できる。

@@ -24,7 +24,7 @@ impl<T: 'static, E: 'static> StreamProvider<T, E> {
         }
     }
 
-    /// 自動破棄の設定を記録する。現時点では購読解除後も実行を継続する。
+    /// 利用されなくなったら、次の flush 境界で Stream を停止し状態を解放する。
     pub const fn auto_dispose(mut self) -> Self {
         self.meta = self.meta.with_auto_dispose(true);
         self
@@ -45,7 +45,9 @@ impl<T: 'static, E: 'static> ProviderBase for StreamProvider<T, E> {
 
 impl<T: 'static, E: 'static> Sealed for StreamProvider<T, E> {}
 
-impl<T: PartialEq + 'static, E: PartialEq + 'static> ReadableProvider for StreamProvider<T, E> {
+impl<T: Clone + PartialEq + 'static, E: Clone + PartialEq + 'static> ReadableProvider
+    for StreamProvider<T, E>
+{
     fn mount(&'static self, container: &mut ProviderContainer) {
         container.mount_stream(self);
     }
