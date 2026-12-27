@@ -1,5 +1,9 @@
-# Rust build artifacts
-/target/
+# Rust build artifacts (root and subcrates such as macros/)
+target/
+**/*.rs.bk
 
-# macOS metadata
+# macOS / Editor metadata
 .DS_Store
+*.swp
+*.swo
+*~
