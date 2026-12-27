@@ -1,9 +1,9 @@
 use crate::{
     container::provider_container::ContainerError,
     provider::{
-        base::{ProviderBase, ProviderId, ProviderMeta, ReadableProvider},
+        base::{ProviderMeta, ReadableProvider},
+        common_macros::impl_provider_common,
         functional::{Comparator, ProviderFactory},
-        override_provider::ProviderOverride,
     },
     reference::provider_ref::Ref,
 };
@@ -14,9 +14,6 @@ enum StateInit<T> {
 }
 
 /// Riverpod-like mutable primitive state provider.
-///
-/// Can be watched by derived `Provider`s via `ref_.watch(&STATE)` and mutated via
-/// `container.set(&STATE, value)` or `container.update(&STATE, |v| ...)`.
 pub struct StateProvider<T: 'static> {
     meta: ProviderMeta,
     init: StateInit<T>,
@@ -25,11 +22,7 @@ pub struct StateProvider<T: 'static> {
 
 impl<T: PartialEq + 'static> StateProvider<T> {
     pub const fn new(name: &'static str, init: ProviderFactory<T>) -> Self {
-        Self {
-            meta: ProviderMeta::new(name),
-            init: StateInit::WithRef(init),
-            comparator: |prev, next| prev != next,
-        }
+        Self::new_with_comparator(name, init, |prev, next| prev != next)
     }
 
     pub const fn value(name: &'static str, init: fn() -> T) -> Self {
@@ -53,43 +46,9 @@ impl<T: 'static> StateProvider<T> {
             comparator,
         }
     }
-
-    pub const fn with_comparator(mut self, comparator: Comparator<T>) -> Self {
-        self.comparator = comparator;
-        self
-    }
-
-    pub const fn auto_dispose(mut self) -> Self {
-        self.meta = self.meta.with_auto_dispose(true);
-        self
-    }
-
-    pub fn id(&'static self) -> ProviderId {
-        self.meta.id()
-    }
-
-    pub fn override_with<F>(&'static self, factory: F) -> ProviderOverride
-    where
-        F: FnMut(&mut Ref<'_>) -> T + 'static,
-    {
-        ProviderOverride::from_factory(self, factory)
-    }
-
-    pub fn override_with_value(&'static self, value: T) -> ProviderOverride
-    where
-        T: Clone,
-    {
-        ProviderOverride::from_factory(self, move |_ref| value.clone())
-    }
 }
 
-impl<T: 'static> ProviderBase for StateProvider<T> {
-    type State = T;
-
-    fn meta(&'static self) -> &'static ProviderMeta {
-        &self.meta
-    }
-}
+impl_provider_common!(StateProvider<T>, state = T);
 
 impl<T: 'static> ReadableProvider for StateProvider<T> {
     fn create_state(&'static self, ref_: &mut Ref<'_>) -> Result<Self::State, ContainerError> {

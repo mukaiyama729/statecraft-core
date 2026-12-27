@@ -5,17 +5,16 @@ use crate::{
     async_support::{async_value::AsyncValue, stream::BoxFuture},
     container::provider_container::{ContainerError, ProviderContainer},
     provider::{
-        base::{NotifierReadable, ProviderBase, ProviderId, ProviderMeta, ReadableProvider},
+        base::{NotifierReadable, ProviderMeta, ReadableProvider},
+        common_macros::{
+            impl_async_override_data, impl_notifier_context_common, impl_provider_common,
+        },
         functional::Comparator,
-        override_provider::ProviderOverride,
     },
     reference::provider_ref::Ref,
 };
 
 /// Asynchronous domain controller equivalent to Riverpod's `AsyncNotifier<T>`.
-///
-/// Use `#[async_notifier]` on an `impl` block to automatically implement `AsyncNotifier`
-/// and generate a typed handle for `container.notifier(&MY_ASYNC_NOTIFIER).action(...)`.
 pub trait AsyncNotifier: Send + Sync + 'static + Sized {
     type Data: 'static;
     type Error: 'static;
@@ -32,37 +31,14 @@ pub struct AsyncNotifierContext<'a, N: AsyncNotifier> {
     provider: &'static AsyncNotifierProvider<N>,
 }
 
+impl_notifier_context_common!(
+    AsyncNotifierContext,
+    trait_bound = AsyncNotifier,
+    provider_ty = AsyncNotifierProvider,
+    state_ty = AsyncValue<N::Data, N::Error>
+);
+
 impl<'a, N: AsyncNotifier> AsyncNotifierContext<'a, N> {
-    pub(crate) fn new(
-        container: &'a mut ProviderContainer,
-        provider: &'static AsyncNotifierProvider<N>,
-    ) -> Self {
-        Self {
-            container,
-            provider,
-        }
-    }
-
-    pub fn logic(&self) -> &'static N {
-        self.provider.logic()
-    }
-
-    pub fn provider(&self) -> &'static AsyncNotifierProvider<N> {
-        self.provider
-    }
-
-    pub fn container(&self) -> &ProviderContainer {
-        self.container
-    }
-
-    pub fn container_mut(&mut self) -> &mut ProviderContainer {
-        self.container
-    }
-
-    pub fn state(&mut self) -> &AsyncValue<N::Data, N::Error> {
-        self.container.read_ref(self.provider)
-    }
-
     pub fn set(&mut self, next: AsyncValue<N::Data, N::Error>) {
         self.container
             .set_async_provider_state(self.provider, next, true);
@@ -80,9 +56,7 @@ impl<'a, N: AsyncNotifier> AsyncNotifierContext<'a, N> {
         self.set(AsyncValue::Error(err));
     }
 
-    /// Spawns an async mutation for this notifier (cancelling any previous in-flight task)
-    /// without resetting current state to `Loading` first.
-    /// When the future completes, state transitions to `AsyncValue::Data` or `AsyncValue::Error`.
+    /// Spawns an async mutation without resetting current state to `Loading` first.
     pub fn spawn<Fut>(&mut self, future: Fut)
     where
         Fut: Future<Output = Result<N::Data, N::Error>> + 'static,
@@ -95,8 +69,7 @@ impl<'a, N: AsyncNotifier> AsyncNotifierContext<'a, N> {
             );
     }
 
-    /// Transitions state to `AsyncValue::Loading` and spawns `future` (equivalent to Riverpod's
-    /// `state = const AsyncLoading(); state = await AsyncValue.guard(() => ...)`).
+    /// Transitions state to `AsyncValue::Loading` and spawns `future`.
     pub fn reload_with<Fut>(&mut self, future: Fut)
     where
         Fut: Future<Output = Result<N::Data, N::Error>> + 'static,
@@ -107,25 +80,6 @@ impl<'a, N: AsyncNotifier> AsyncNotifierContext<'a, N> {
                 Box::pin(future),
                 true,
             );
-    }
-
-    pub fn read<P>(&mut self, other: &'static P) -> P::State
-    where
-        P: ReadableProvider,
-        P::State: Clone,
-    {
-        self.container.read(other)
-    }
-
-    pub fn read_ref<P>(&mut self, other: &'static P) -> &P::State
-    where
-        P: ReadableProvider,
-    {
-        self.container.read_ref(other)
-    }
-
-    pub fn invalidate_self(&mut self) {
-        self.container.invalidate(self.provider);
     }
 }
 
@@ -142,11 +96,7 @@ where
     N::Error: PartialEq,
 {
     pub const fn new(name: &'static str, notifier: N) -> Self {
-        Self {
-            meta: ProviderMeta::new(name),
-            notifier,
-            comparator: |prev, next| prev != next,
-        }
+        Self::new_with_comparator(name, notifier, |prev, next| prev != next)
     }
 }
 
@@ -163,58 +113,20 @@ impl<N: AsyncNotifier> AsyncNotifierProvider<N> {
         }
     }
 
-    pub const fn with_comparator(
-        mut self,
-        comparator: Comparator<AsyncValue<N::Data, N::Error>>,
-    ) -> Self {
-        self.comparator = comparator;
-        self
-    }
-
-    pub const fn auto_dispose(mut self) -> Self {
-        self.meta = self.meta.with_auto_dispose(true);
-        self
-    }
-
     pub const fn logic(&self) -> &N {
         &self.notifier
     }
-
-    pub fn id(&'static self) -> ProviderId {
-        self.meta.id()
-    }
-
-    pub fn override_with<F>(&'static self, factory: F) -> ProviderOverride
-    where
-        F: FnMut(&mut Ref<'_>) -> AsyncValue<N::Data, N::Error> + 'static,
-    {
-        ProviderOverride::from_factory(self, factory)
-    }
-
-    pub fn override_with_value(&'static self, value: AsyncValue<N::Data, N::Error>) -> ProviderOverride
-    where
-        N::Data: Clone,
-        N::Error: Clone,
-    {
-        ProviderOverride::from_factory(self, move |_ref| value.clone())
-    }
-
-    pub fn override_with_data(&'static self, data: N::Data) -> ProviderOverride
-    where
-        N::Data: Clone,
-        N::Error: Clone,
-    {
-        self.override_with_value(AsyncValue::Data(data))
-    }
 }
 
-impl<N: AsyncNotifier> ProviderBase for AsyncNotifierProvider<N> {
-    type State = AsyncValue<N::Data, N::Error>;
-
-    fn meta(&'static self) -> &'static ProviderMeta {
-        &self.meta
-    }
-}
+impl_provider_common!(
+    AsyncNotifierProvider<N: AsyncNotifier>,
+    state = AsyncValue<N::Data, N::Error>
+);
+impl_async_override_data!(
+    AsyncNotifierProvider<N: AsyncNotifier>,
+    data = N::Data,
+    error = N::Error
+);
 
 impl<N: AsyncNotifier> ReadableProvider for AsyncNotifierProvider<N> {
     fn create_state(&'static self, ref_: &mut Ref<'_>) -> Result<Self::State, ContainerError> {

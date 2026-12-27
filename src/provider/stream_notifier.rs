@@ -8,17 +8,17 @@ use crate::{
     },
     container::provider_container::{ContainerError, ProviderContainer},
     provider::{
-        base::{NotifierReadable, ProviderBase, ProviderId, ProviderMeta, ReadableProvider},
+        base::{NotifierReadable, ProviderMeta, ReadableProvider},
+        common_macros::{
+            impl_async_override_data, impl_notifier_context_common, impl_provider_common,
+        },
         functional::Comparator,
         override_provider::ProviderOverride,
     },
     reference::provider_ref::Ref,
 };
 
-/// Stream-backed domain controller equivalent to Riverpod's `StreamNotifier<T>` (Async Stream Notifier).
-///
-/// Subscribes to a continuous [`BoxStream`] in `build`, while exposing imperative action methods
-/// via `container.notifier(&MY_STREAM_NOTIFIER).action(...)` to inject values, pause/stop, or switch streams.
+/// Stream-backed domain controller equivalent to Riverpod's `StreamNotifier<T>`.
 pub trait StreamNotifier: Send + Sync + 'static + Sized {
     type Data: 'static;
     type Error: 'static;
@@ -35,37 +35,14 @@ pub struct StreamNotifierContext<'a, N: StreamNotifier> {
     provider: &'static StreamNotifierProvider<N>,
 }
 
+impl_notifier_context_common!(
+    StreamNotifierContext,
+    trait_bound = StreamNotifier,
+    provider_ty = StreamNotifierProvider,
+    state_ty = AsyncValue<N::Data, N::Error>
+);
+
 impl<'a, N: StreamNotifier> StreamNotifierContext<'a, N> {
-    pub(crate) fn new(
-        container: &'a mut ProviderContainer,
-        provider: &'static StreamNotifierProvider<N>,
-    ) -> Self {
-        Self {
-            container,
-            provider,
-        }
-    }
-
-    pub fn logic(&self) -> &'static N {
-        self.provider.logic()
-    }
-
-    pub fn provider(&self) -> &'static StreamNotifierProvider<N> {
-        self.provider
-    }
-
-    pub fn container(&self) -> &ProviderContainer {
-        self.container
-    }
-
-    pub fn container_mut(&mut self) -> &mut ProviderContainer {
-        self.container
-    }
-
-    pub fn state(&mut self) -> &AsyncValue<N::Data, N::Error> {
-        self.container.read_ref(self.provider)
-    }
-
     /// Updates the current `AsyncValue` WITHOUT cancelling the active background stream.
     pub fn emit_immediate(&mut self, next: AsyncValue<N::Data, N::Error>) {
         self.container
@@ -95,7 +72,7 @@ impl<'a, N: StreamNotifier> StreamNotifierContext<'a, N> {
         self.container.cancel_async_task(self.provider.id())
     }
 
-    /// Replaces the active background stream (optionally resetting state to `Loading` first).
+    /// Replaces the active background stream.
     pub fn replace_stream(
         &mut self,
         stream: BoxStream<Result<N::Data, N::Error>>,
@@ -115,8 +92,7 @@ impl<'a, N: StreamNotifier> StreamNotifierContext<'a, N> {
         F: FnOnce(StreamEmitter<N::Data, N::Error>) -> Fut,
         Fut: Future<Output = ()> + 'static,
     {
-        let stream = async_stream(producer_fn);
-        self.replace_stream(stream, reset_loading);
+        self.replace_stream(async_stream(producer_fn), reset_loading);
     }
 
     /// Cancels the current stream and runs a one-shot async future to produce the next state.
@@ -130,25 +106,6 @@ impl<'a, N: StreamNotifier> StreamNotifierContext<'a, N> {
                 Box::pin(future),
                 reset_loading,
             );
-    }
-
-    pub fn read<P>(&mut self, other: &'static P) -> P::State
-    where
-        P: ReadableProvider,
-        P::State: Clone,
-    {
-        self.container.read(other)
-    }
-
-    pub fn read_ref<P>(&mut self, other: &'static P) -> &P::State
-    where
-        P: ReadableProvider,
-    {
-        self.container.read_ref(other)
-    }
-
-    pub fn invalidate_self(&mut self) {
-        self.container.invalidate(self.provider);
     }
 }
 
@@ -165,11 +122,7 @@ where
     N::Error: PartialEq,
 {
     pub const fn new(name: &'static str, notifier: N) -> Self {
-        Self {
-            meta: ProviderMeta::new(name),
-            notifier,
-            comparator: |prev, next| prev != next,
-        }
+        Self::new_with_comparator(name, notifier, |prev, next| prev != next)
     }
 }
 
@@ -186,32 +139,8 @@ impl<N: StreamNotifier> StreamNotifierProvider<N> {
         }
     }
 
-    pub const fn with_comparator(
-        mut self,
-        comparator: Comparator<AsyncValue<N::Data, N::Error>>,
-    ) -> Self {
-        self.comparator = comparator;
-        self
-    }
-
-    pub const fn auto_dispose(mut self) -> Self {
-        self.meta = self.meta.with_auto_dispose(true);
-        self
-    }
-
     pub const fn logic(&self) -> &N {
         &self.notifier
-    }
-
-    pub fn id(&'static self) -> ProviderId {
-        self.meta.id()
-    }
-
-    pub fn override_with<F>(&'static self, factory: F) -> ProviderOverride
-    where
-        F: FnMut(&mut Ref<'_>) -> AsyncValue<N::Data, N::Error> + 'static,
-    {
-        ProviderOverride::from_factory(self, factory)
     }
 
     pub fn override_with_stream<F>(&'static self, mut stream_factory: F) -> ProviderOverride
@@ -224,31 +153,17 @@ impl<N: StreamNotifier> StreamNotifierProvider<N> {
             AsyncValue::Loading
         })
     }
-
-    pub fn override_with_value(&'static self, value: AsyncValue<N::Data, N::Error>) -> ProviderOverride
-    where
-        N::Data: Clone,
-        N::Error: Clone,
-    {
-        ProviderOverride::from_factory(self, move |_ref| value.clone())
-    }
-
-    pub fn override_with_data(&'static self, data: N::Data) -> ProviderOverride
-    where
-        N::Data: Clone,
-        N::Error: Clone,
-    {
-        self.override_with_value(AsyncValue::Data(data))
-    }
 }
 
-impl<N: StreamNotifier> ProviderBase for StreamNotifierProvider<N> {
-    type State = AsyncValue<N::Data, N::Error>;
-
-    fn meta(&'static self) -> &'static ProviderMeta {
-        &self.meta
-    }
-}
+impl_provider_common!(
+    StreamNotifierProvider<N: StreamNotifier>,
+    state = AsyncValue<N::Data, N::Error>
+);
+impl_async_override_data!(
+    StreamNotifierProvider<N: StreamNotifier>,
+    data = N::Data,
+    error = N::Error
+);
 
 impl<N: StreamNotifier> ReadableProvider for StreamNotifierProvider<N> {
     fn create_state(&'static self, ref_: &mut Ref<'_>) -> Result<Self::State, ContainerError> {

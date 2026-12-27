@@ -5,7 +5,8 @@ use crate::{
     },
     container::provider_container::ContainerError,
     provider::{
-        base::{ProviderBase, ProviderId, ProviderMeta, ReadableProvider},
+        base::{ProviderMeta, ReadableProvider},
+        common_macros::{impl_async_override_data, impl_provider_common},
         functional::Comparator,
         override_provider::ProviderOverride,
     },
@@ -13,7 +14,6 @@ use crate::{
 };
 
 pub type StreamProviderFactory<T, E> = for<'a> fn(&mut Ref<'a>) -> BoxStream<Result<T, E>>;
-
 pub type EmitterStreamFactory<T, E> =
     for<'a> fn(&mut Ref<'a>, StreamEmitter<T, E>) -> BoxFuture<()>;
 
@@ -22,9 +22,7 @@ enum StreamSource<T: 'static, E: 'static> {
     Emitter(EmitterStreamFactory<T, E>),
 }
 
-/// Reactive stream provider whose state is [`AsyncValue<T, E>`], updating continuously as items arrive.
-///
-/// Automatically drops/cancels the active stream on rebuild or `auto_dispose`.
+/// Reactive stream provider whose state is [`AsyncValue<T, E>`].
 pub struct StreamProvider<T: 'static, E: 'static = &'static str> {
     meta: ProviderMeta,
     source: StreamSource<T, E>,
@@ -33,19 +31,11 @@ pub struct StreamProvider<T: 'static, E: 'static = &'static str> {
 
 impl<T: PartialEq + 'static, E: PartialEq + 'static> StreamProvider<T, E> {
     pub const fn new(name: &'static str, factory: StreamProviderFactory<T, E>) -> Self {
-        Self {
-            meta: ProviderMeta::new(name),
-            source: StreamSource::Poll(factory),
-            comparator: |prev, next| prev != next,
-        }
+        Self::new_with_comparator(name, factory, |prev, next| prev != next)
     }
 
     pub const fn from_emitter(name: &'static str, factory: EmitterStreamFactory<T, E>) -> Self {
-        Self {
-            meta: ProviderMeta::new(name),
-            source: StreamSource::Emitter(factory),
-            comparator: |prev, next| prev != next,
-        }
+        Self::from_emitter_with_comparator(name, factory, |prev, next| prev != next)
     }
 }
 
@@ -74,27 +64,6 @@ impl<T: 'static, E: 'static> StreamProvider<T, E> {
         }
     }
 
-    pub const fn with_comparator(mut self, comparator: Comparator<AsyncValue<T, E>>) -> Self {
-        self.comparator = comparator;
-        self
-    }
-
-    pub const fn auto_dispose(mut self) -> Self {
-        self.meta = self.meta.with_auto_dispose(true);
-        self
-    }
-
-    pub fn id(&'static self) -> ProviderId {
-        self.meta.id()
-    }
-
-    pub fn override_with<F>(&'static self, factory: F) -> ProviderOverride
-    where
-        F: FnMut(&mut Ref<'_>) -> AsyncValue<T, E> + 'static,
-    {
-        ProviderOverride::from_factory(self, factory)
-    }
-
     pub fn override_with_stream<F>(&'static self, mut stream_factory: F) -> ProviderOverride
     where
         F: FnMut(&mut Ref<'_>) -> BoxStream<Result<T, E>> + 'static,
@@ -105,31 +74,10 @@ impl<T: 'static, E: 'static> StreamProvider<T, E> {
             AsyncValue::Loading
         })
     }
-
-    pub fn override_with_value(&'static self, value: AsyncValue<T, E>) -> ProviderOverride
-    where
-        T: Clone,
-        E: Clone,
-    {
-        ProviderOverride::from_factory(self, move |_ref| value.clone())
-    }
-
-    pub fn override_with_data(&'static self, data: T) -> ProviderOverride
-    where
-        T: Clone,
-        E: Clone,
-    {
-        self.override_with_value(AsyncValue::Data(data))
-    }
 }
 
-impl<T: 'static, E: 'static> ProviderBase for StreamProvider<T, E> {
-    type State = AsyncValue<T, E>;
-
-    fn meta(&'static self) -> &'static ProviderMeta {
-        &self.meta
-    }
-}
+impl_provider_common!(StreamProvider<T, E>, state = AsyncValue<T, E>);
+impl_async_override_data!(StreamProvider<T, E>, data = T, error = E);
 
 impl<T: 'static, E: 'static> ReadableProvider for StreamProvider<T, E> {
     fn create_state(&'static self, ref_: &mut Ref<'_>) -> Result<Self::State, ContainerError> {
