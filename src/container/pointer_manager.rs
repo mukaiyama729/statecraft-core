@@ -1,9 +1,9 @@
-use alloc::collections::BTreeMap;
+use alloc::{collections::BTreeMap, vec::Vec};
 
 use crate::{
     container::pointer::ProviderPointer,
     element::element::ProviderElement,
-    provider::{base::ProviderId, functional::Provider},
+    provider::base::{ProviderId, ReadableProvider},
 };
 
 pub(crate) struct ProviderPointerManager {
@@ -25,22 +25,19 @@ impl ProviderPointerManager {
         self.pointers.get_mut(&id)
     }
 
-    // ここでstaticなProviderインスタンスを以下のように保存
-    // provider_id: ProviderPointer
-    // ProviderPointerはProviderElementをヒープ上におくための入れ物
-    pub(crate) fn upsert<T: PartialEq + 'static>(
-        &mut self,
-        provider: &'static Provider<T>,
-    ) -> &mut ProviderPointer {
+    pub(crate) fn upsert<P: ReadableProvider>(&mut self, provider: &'static P) -> &mut ProviderPointer {
         self.pointers.entry(provider.id()).or_insert_with(|| {
-            let element = ProviderElement::new(provider);
-
+            let element = ProviderElement::from_provider(provider);
             ProviderPointer::new(element)
         })
     }
 
-    pub(crate) fn contains(&self, id: ProviderId) -> bool {
-        self.pointers.contains_key(&id)
+    pub(crate) fn insert_override(&mut self, id: ProviderId, pointer: ProviderPointer) {
+        self.pointers.insert(id, pointer);
+    }
+
+    pub(crate) fn ids(&self) -> Vec<ProviderId> {
+        self.pointers.keys().copied().collect()
     }
 
     pub(crate) fn remove(&mut self, id: ProviderId) -> Option<ProviderPointer> {

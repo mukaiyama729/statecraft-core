@@ -1,6 +1,7 @@
 pub mod listener;
 pub mod subscription;
 pub mod subscription_store;
-pub use subscription::{Subscription, SubscriptionId};
+pub mod watcher;
 
-pub(crate) use subscription_store::SubscriptionStore;
+pub use subscription::{Subscription, SubscriptionId};
+pub use watcher::{AsyncWatcher, NextValue};

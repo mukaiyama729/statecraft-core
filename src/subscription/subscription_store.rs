@@ -1,10 +1,9 @@
-use core::{any::Any, task::ready};
-
-use alloc::{boxed::Box, collections::BTreeMap, rc::Rc};
+use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, vec::Vec};
+use core::any::Any;
 
 use crate::{
     container::provider_container::ContainerError,
-    provider::{base::ProviderId, functional::Provider},
+    provider::base::{ProviderId, ReadableProvider},
     subscription::{
         listener::{ErasedListener, Listener},
         subscription::{Subscription, SubscriptionId},
@@ -23,20 +22,20 @@ impl SubscriptionStore {
     pub(crate) const fn new() -> Self {
         Self {
             next_id: 0u64,
-            owner: None, // 初回registerの段階でownerである()Union型が作られる
+            owner: None,
             listeners: BTreeMap::new(),
         }
     }
 
-    pub fn register<T: 'static, F>(
+    pub fn register<P, F>(
         &mut self,
-        provider: &'static Provider<T>,
+        provider: &'static P,
         mut callback: F,
-        initial: Option<&T>,
+        initial: Option<&P::State>,
     ) -> Result<Subscription, ContainerError>
     where
-        T: 'static,
-        F: FnMut(Option<&T>, &T) + 'static,
+        P: ReadableProvider,
+        F: FnMut(Option<&P::State>, &P::State) + 'static,
     {
         let id = SubscriptionId::new(self.next_id);
         self.next_id = self
@@ -49,7 +48,7 @@ impl SubscriptionStore {
         }
 
         let provider_id = provider.id();
-        let listener = Listener::<T, F>::new(callback);
+        let listener = Listener::<P::State, F>::new(callback);
         self.listeners
             .entry(provider_id)
             .or_default()
@@ -75,6 +74,11 @@ impl SubscriptionStore {
         }
         Ok(())
     }
+
+    pub(crate) fn listened_provider_ids(&self) -> Vec<ProviderId> {
+        self.listeners.keys().copied().collect()
+    }
+
     pub(crate) fn remove(&mut self, subscription: &Subscription) -> bool {
         let Some(owner) = self.owner.as_ref() else {
             return false;
