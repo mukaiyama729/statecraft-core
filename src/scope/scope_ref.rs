@@ -13,22 +13,22 @@ use crate::{
         state::StateProvider,
     },
     scope::{
-        consumer::{ClosureConsumer, Consumer, ConsumerRef, ConsumerWidget},
+        consumer::{ClosureConsumer, Consumer, ConsumerHandle, ConsumerRef},
         provider_scope::{RunAsync, ScopeInner},
     },
     subscription::{AsyncWatcher, Subscription},
 };
 
-/// Lightweight `Copy` handle (1 pointer) analogous to Riverpod's `WidgetRef`.
+/// Lightweight `Copy` handle (1 pointer) to a [`ProviderScope`](crate::scope::ProviderScope).
 ///
-/// Can be exported as `pub static REF: WidgetRef<'static> = SCOPE.widget_ref();` and imported
-/// directly across modules on bare metal, or created locally per test via `scope.widget_ref()`.
+/// Can be exported as `pub static REF: ScopeRef<'static> = SCOPE.scope_ref();` and imported
+/// directly across modules on bare metal, or created locally per test via `scope.scope_ref()`.
 #[derive(Clone, Copy)]
-pub struct WidgetRef<'a> {
+pub struct ScopeRef<'a> {
     pub(crate) scope: &'a ScopeInner,
 }
 
-impl<'a> WidgetRef<'a> {
+impl<'a> ScopeRef<'a> {
     pub(crate) fn with_container_mut<R>(
         self,
         f: impl FnOnce(&mut ProviderContainer) -> R,
@@ -40,7 +40,7 @@ impl<'a> WidgetRef<'a> {
     /// Runs the continuous background async/stream event loop (spawn once on Embassy, Tokio, etc.).
     pub fn run(self) -> RunAsync<'a> {
         RunAsync {
-            widget_ref: self,
+            scope_ref: self,
             attached: false,
         }
     }
@@ -165,16 +165,16 @@ impl<'a> WidgetRef<'a> {
     }
 
     /// Mounts a closure-based reactive [`Consumer`] tied to this scope.
-    pub fn consumer<F>(self, builder: F) -> Consumer<'a, ClosureConsumer<F>>
+    pub fn consumer<F>(self, f: F) -> ConsumerHandle<'a, ClosureConsumer<F>>
     where
         F: FnMut(&mut ConsumerRef<'_>) + 'static,
     {
-        self.scope.mount_consumer(ClosureConsumer::new(builder))
+        self.scope.mount_consumer(ClosureConsumer::new(f))
     }
 
-    /// Mounts a struct implementing [`ConsumerWidget`] tied to this scope.
-    pub fn mount<W: ConsumerWidget>(self, widget: W) -> Consumer<'a, W> {
-        self.scope.mount_consumer(widget)
+    /// Mounts a struct implementing [`Consumer`] tied to this scope.
+    pub fn mount<C: Consumer>(self, consumer: C) -> ConsumerHandle<'a, C> {
+        self.scope.mount_consumer(consumer)
     }
 
     pub fn invalidate<P: ProviderBase>(self, provider: &'static P) -> bool {
@@ -212,14 +212,14 @@ impl<'a> WidgetRef<'a> {
     }
 }
 
-/// Target accepted by [`WidgetRef::read`], [`ProviderScope::read`], and [`ConsumerRef::read`]:
+/// Target accepted by [`ScopeRef::read`], [`ProviderScope::read`](crate::scope::ProviderScope::read), and [`ConsumerRef::read`]:
 /// - `&PROVIDER` -> `P::State`
 /// - `PROVIDER.notifier()` -> typed notifier handle
 /// - `PROVIDER.future()` -> [`ResolveFuture`] resolving to `Result<T, E>`
 pub trait ScopeReadTarget {
     type Output<'a>;
 
-    fn read_from_scope(self, widget_ref: WidgetRef<'_>) -> Self::Output<'_>;
+    fn read_from_scope(self, scope_ref: ScopeRef<'_>) -> Self::Output<'_>;
 }
 
 impl<P> ScopeReadTarget for &'static P
@@ -229,14 +229,14 @@ where
 {
     type Output<'a> = P::State;
 
-    fn read_from_scope(self, widget_ref: WidgetRef<'_>) -> P::State {
-        let (val, recheck) = widget_ref.with_container_mut(|c| {
+    fn read_from_scope(self, scope_ref: ScopeRef<'_>) -> P::State {
+        let (val, recheck) = scope_ref.with_container_mut(|c| {
             let v = c.read(self);
             let recheck = !c.has_async_runner() && c.has_active_async_tasks();
             (v, recheck)
         });
         if recheck {
-            widget_ref.with_container_mut(|c| c.read(self))
+            scope_ref.with_container_mut(|c| c.read(self))
         } else {
             val
         }
@@ -246,9 +246,9 @@ where
 impl<P: NotifierReadable> ScopeReadTarget for NotifierTarget<P> {
     type Output<'a> = P::Handle<'a>;
 
-    fn read_from_scope(self, widget_ref: WidgetRef<'_>) -> P::Handle<'_> {
+    fn read_from_scope(self, scope_ref: ScopeRef<'_>) -> P::Handle<'_> {
         self.0
-            .create_handle(ContainerBorrow::Scoped(widget_ref.scope.write_guard()))
+            .create_handle(ContainerBorrow::Scoped(scope_ref.scope.write_guard()))
     }
 }
 
@@ -260,7 +260,7 @@ where
 {
     type Output<'a> = ResolveFuture<'a, P>;
 
-    fn read_from_scope(self, widget_ref: WidgetRef<'_>) -> ResolveFuture<'_, P> {
-        ResolveFuture::new_scoped(widget_ref, self.0)
+    fn read_from_scope(self, scope_ref: ScopeRef<'_>) -> ResolveFuture<'_, P> {
+        ResolveFuture::new_scoped(scope_ref, self.0)
     }
 }

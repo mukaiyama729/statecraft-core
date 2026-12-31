@@ -2,7 +2,7 @@
 //! Riverpod-inspired reactive state management implemented in `#![no_std]` + `alloc`.
 //!
 //! One task/core owns a [`ProviderScope`] (or [`StaticProviderScope`] on bare metal).
-//! Devices and views consume state via [`Consumer`] / [`WidgetRef`]; share events from ISRs or
+//! Devices and views consume state via [`Consumer`] / [`ScopeRef`]; share events from ISRs or
 //! other cores via channels or [`AsyncWatcher`].
 extern crate alloc;
 extern crate self as statecraft_core;
@@ -34,8 +34,8 @@ pub use provider::{
 };
 pub use reference::provider_ref::Ref;
 pub use scope::{
-    ClosureConsumer, Consumer, ConsumerRef, ConsumerWidget, ProviderScope, RunAsync,
-    ScopeReadTarget, StaticProviderScope, WidgetRef,
+    ClosureConsumer, Consumer, ConsumerHandle, ConsumerRef, ProviderScope, RunAsync,
+    ScopeReadTarget, ScopeRef, StaticProviderScope,
 };
 pub use subscription::{AsyncWatcher, NextValue, Subscription, SubscriptionId};
 
@@ -48,12 +48,12 @@ pub use statecraft_macros::{
 pub mod prelude {
     pub use crate::{
         AsyncNotifier, AsyncNotifierContext, AsyncNotifierProvider, AsyncValue, AsyncWatcher,
-        BoxFuture, BoxStream, Consumer, ConsumerRef, ConsumerWidget, ContainerError,
+        BoxFuture, BoxStream, Consumer, ConsumerHandle, ConsumerRef, ContainerError,
         ContainerReadTarget, FutureProvider, Notifier, NotifierContext, NotifierProvider,
         NotifierReadable, PollStream, Provider, ProviderBase, ProviderContainer, ProviderId,
         ProviderOverride, ProviderScope, ReadableProvider, Ref, RunAsync, ScopeReadTarget,
-        StateProvider, StaticProviderScope, StreamEmitter, StreamNotifier, StreamNotifierContext,
-        StreamNotifierProvider, StreamProvider, Subscription, WidgetRef, async_stream,
+        ScopeRef, StateProvider, StaticProviderScope, StreamEmitter, StreamNotifier,
+        StreamNotifierContext, StreamNotifierProvider, StreamProvider, Subscription, async_stream,
         iter_stream, poll_fn_stream,
     };
     #[cfg(feature = "macros")]

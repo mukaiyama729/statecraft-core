@@ -21,10 +21,10 @@ use crate::{
     },
     scope::{
         consumer::{
-            ClosureConsumer, Consumer, ConsumerId, ConsumerNode, ConsumerRef, ConsumerWidget,
+            ClosureConsumer, Consumer, ConsumerHandle, ConsumerId, ConsumerNode, ConsumerRef,
             ErasedConsumer,
         },
-        widget_ref::{ScopeReadTarget, WidgetRef},
+        scope_ref::{ScopeReadTarget, ScopeRef},
     },
     subscription::{AsyncWatcher, Subscription},
 };
@@ -65,7 +65,7 @@ impl<'a> BusyGuard<'a> {
 
         if !acquired {
             panic!(
-                "ProviderScope / WidgetRef accessed concurrently (e.g. from an ISR or another thread)"
+                "ProviderScope / ScopeRef accessed concurrently (e.g. from an ISR or another thread)"
             );
         }
         Self(flag)
@@ -90,7 +90,7 @@ pub(crate) struct ScopeInner {
 }
 
 // SAFETY: `ScopeInner` is designed for single-core / single-thread reactive ownership while
-// permitting `static SCOPE` and `pub static REF: WidgetRef<'static> = SCOPE.widget_ref();` on
+// permitting `static SCOPE` and `pub static REF: ScopeRef<'static> = SCOPE.scope_ref();` on
 // bare metal. All internal `RefCell`/`Cell` accesses are serialized by `busy: AtomicBool`
 // (preventing UB on accidental ISR preemption), and `owner_thread` enforces single-thread
 // affinity under `std` test harnesses.
@@ -131,7 +131,7 @@ impl ScopeInner {
             Ok(_) => {}
             Err(existing) if existing == current => {}
             Err(_) => panic!(
-                "ProviderScope / static WidgetRef accessed from multiple threads; each scope belongs to a single thread/core"
+                "ProviderScope / static ScopeRef accessed from multiple threads; each scope belongs to a single thread/core"
             ),
         }
     }
@@ -220,7 +220,7 @@ impl ScopeInner {
             };
 
             if let Some(consumer) = next_consumer {
-                consumer.borrow_mut().rebuild(self);
+                consumer.borrow_mut().update(self);
                 continue;
             }
 
@@ -246,7 +246,7 @@ impl ScopeInner {
         }
     }
 
-    pub(crate) fn mount_consumer<W: ConsumerWidget>(&self, widget: W) -> Consumer<'_, W> {
+    pub(crate) fn mount_consumer<C: Consumer>(&self, consumer: C) -> ConsumerHandle<'_, C> {
         let (id, node) = {
             let _busy = self.lock_busy();
             let raw_id = self.next_consumer_id.get();
@@ -256,16 +256,16 @@ impl ScopeInner {
                     .expect("ProviderScope consumer ID exhausted"),
             );
             let id = ConsumerId(raw_id);
-            let node = Rc::new(RefCell::new(ConsumerNode::new(id, widget)));
+            let node = Rc::new(RefCell::new(ConsumerNode::new(id, consumer)));
             let erased: Rc<RefCell<dyn ErasedConsumer>> = node.clone();
             self.consumers.borrow_mut().insert(id, erased);
             (id, node)
         };
 
-        node.borrow_mut().rebuild(self);
+        node.borrow_mut().update(self);
         self.flush();
 
-        Consumer::new(self, id, node)
+        ConsumerHandle::new(self, id, node)
     }
 
     pub(crate) fn unmount_consumer(&self, id: ConsumerId) {
@@ -290,7 +290,7 @@ impl ScopeInner {
 }
 
 /// Interior-mutability write guard over [`ProviderContainer`] that releases the container
-/// borrow and atomic busy guard before flushing listener callbacks and dirty [`Consumer`] rebuilds.
+/// borrow and atomic busy guard before flushing listener callbacks and dirty [`Consumer`] updates.
 #[doc(hidden)]
 pub struct ScopeWriteGuard<'a> {
     scope: &'a ScopeInner,
@@ -320,7 +320,7 @@ impl Drop for ScopeWriteGuard<'_> {
     }
 }
 
-/// Event-loop `Future` returned by [`WidgetRef::run`] and [`ProviderScope::run`].
+/// Event-loop `Future` returned by [`ScopeRef::run`] and [`ProviderScope::run`].
 ///
 /// Spawn this once on your async runtime (e.g. an `#[embassy_executor::task]` on bare metal or
 /// `tokio::task::spawn_local`) so all `FutureProvider`, `StreamProvider`, `AsyncNotifier`, and
@@ -330,7 +330,7 @@ impl Drop for ScopeWriteGuard<'_> {
 /// automatically wakes via `Waker` whenever a new async/stream provider is spawned or an I/O
 /// future becomes ready.
 pub struct RunAsync<'a> {
-    pub(crate) widget_ref: WidgetRef<'a>,
+    pub(crate) scope_ref: ScopeRef<'a>,
     pub(crate) attached: bool,
 }
 
@@ -338,7 +338,7 @@ impl Future for RunAsync<'_> {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let scope = self.widget_ref.scope;
+        let scope = self.scope_ref.scope;
         if !self.attached {
             self.attached = true;
             let _busy = scope.lock_busy();
@@ -390,8 +390,8 @@ impl Future for RunAsync<'_> {
 impl Drop for RunAsync<'_> {
     fn drop(&mut self) {
         if self.attached {
-            let _busy = self.widget_ref.scope.lock_busy();
-            self.widget_ref
+            let _busy = self.scope_ref.scope.lock_busy();
+            self.scope_ref
                 .scope
                 .borrow_container_raw_mut()
                 .set_async_runner_active(false);
@@ -399,8 +399,8 @@ impl Drop for RunAsync<'_> {
     }
 }
 
-/// Riverpod-style root scope that encapsulates a [`ProviderContainer`], issues `const`-constructible
-/// [`WidgetRef`] handles, and drives reactive [`Consumer`] nodes.
+/// Root scope that encapsulates a [`ProviderContainer`], issues `const`-constructible
+/// [`ScopeRef`] handles, and drives reactive [`Consumer`] nodes.
 pub struct ProviderScope {
     inner: ScopeInner,
 }
@@ -439,39 +439,39 @@ impl ProviderScope {
         self.inner.write_guard().override_provider(item);
     }
 
-    /// Returns a lightweight `Copy` [`WidgetRef`] handle (1 pointer).
+    /// Returns a lightweight `Copy` [`ScopeRef`] handle (1 pointer).
     ///
-    /// Because this is a `const fn`, you can export `WidgetRef<'static>` directly as a `pub static`:
+    /// Because this is a `const fn`, you can export `ScopeRef<'static>` directly as a `pub static`:
     /// ```ignore
     /// static SCOPE: StaticProviderScope = StaticProviderScope::new();
-    /// pub static REF: WidgetRef<'static> = SCOPE.widget_ref();
+    /// pub static REF: ScopeRef<'static> = SCOPE.scope_ref();
     /// ```
-    pub const fn widget_ref(&self) -> WidgetRef<'_> {
-        WidgetRef { scope: &self.inner }
+    pub const fn scope_ref(&self) -> ScopeRef<'_> {
+        ScopeRef { scope: &self.inner }
     }
 
     /// Mounts a closure-based reactive [`Consumer`] whose body automatically re-runs whenever
     /// any `ref_.watch` or `ref_.select` dependency changes, and auto-unsubscribes on drop.
-    pub fn consumer<F>(&self, builder: F) -> Consumer<'_, ClosureConsumer<F>>
+    pub fn consumer<F>(&self, f: F) -> ConsumerHandle<'_, ClosureConsumer<F>>
     where
         F: FnMut(&mut ConsumerRef<'_>) + 'static,
     {
-        self.widget_ref().consumer(builder)
+        self.scope_ref().consumer(f)
     }
 
-    /// Mounts a struct implementing [`ConsumerWidget`] (e.g., a bare-metal device driver owning
-    /// HAL peripherals), running `build` immediately and on every watched state change.
-    pub fn mount<W: ConsumerWidget>(&self, widget: W) -> Consumer<'_, W> {
-        self.widget_ref().mount(widget)
+    /// Mounts a struct implementing [`Consumer`] (e.g., a bare-metal device driver owning
+    /// HAL peripherals), running `update` immediately and on every watched state change.
+    pub fn mount<C: Consumer>(&self, consumer: C) -> ConsumerHandle<'_, C> {
+        self.scope_ref().mount(consumer)
     }
 
     /// Runs the continuous background async/stream event loop for this scope (for Embassy, Tokio, etc.).
     pub fn run(&self) -> RunAsync<'_> {
-        self.widget_ref().run()
+        self.scope_ref().run()
     }
 
     pub fn read<T: ScopeReadTarget>(&self, target: T) -> T::Output<'_> {
-        self.widget_ref().read(target)
+        self.scope_ref().read(target)
     }
 
     pub fn try_read<P>(&self, provider: &'static P) -> Result<P::State, ContainerError>
@@ -479,7 +479,7 @@ impl ProviderScope {
         P: ReadableProvider,
         P::State: Clone,
     {
-        self.widget_ref().try_read(provider)
+        self.scope_ref().try_read(provider)
     }
 
     pub fn with_ref<P, R, F>(&self, provider: &'static P, f: F) -> R
@@ -487,18 +487,18 @@ impl ProviderScope {
         P: ReadableProvider,
         F: FnOnce(&P::State) -> R,
     {
-        self.widget_ref().with_ref(provider, f)
+        self.scope_ref().with_ref(provider, f)
     }
 
     pub fn set<T: 'static>(&self, provider: &'static StateProvider<T>, next: T) {
-        self.widget_ref().set(provider, next);
+        self.scope_ref().set(provider, next);
     }
 
     pub fn update<T: 'static, R, F>(&self, provider: &'static StateProvider<T>, updater: F) -> R
     where
         F: FnOnce(&mut T) -> R,
     {
-        self.widget_ref().update(provider, updater)
+        self.scope_ref().update(provider, updater)
     }
 
     pub fn listen<P, F>(&self, provider: &'static P, callback: F) -> Subscription
@@ -507,7 +507,7 @@ impl ProviderScope {
         P::State: Clone,
         F: FnMut(Option<&P::State>, &P::State) + 'static,
     {
-        self.widget_ref().listen(provider, callback)
+        self.scope_ref().listen(provider, callback)
     }
 
     pub fn listen_with_options<P, F>(
@@ -521,12 +521,12 @@ impl ProviderScope {
         P::State: Clone,
         F: FnMut(Option<&P::State>, &P::State) + 'static,
     {
-        self.widget_ref()
+        self.scope_ref()
             .listen_with_options(provider, callback, fire_immediately)
     }
 
     pub fn unsubscribe(&self, subscription: &Subscription) -> bool {
-        self.widget_ref().unsubscribe(subscription)
+        self.scope_ref().unsubscribe(subscription)
     }
 
     pub fn watch_async<P>(&self, provider: &'static P) -> AsyncWatcher<P::State>
@@ -534,11 +534,11 @@ impl ProviderScope {
         P: ReadableProvider,
         P::State: Clone,
     {
-        self.widget_ref().watch_async(provider)
+        self.scope_ref().watch_async(provider)
     }
 
     pub fn invalidate<P: ProviderBase>(&self, provider: &'static P) -> bool {
-        self.widget_ref().invalidate(provider)
+        self.scope_ref().invalidate(provider)
     }
 
     pub fn refresh<P>(&self, provider: &'static P) -> P::State
@@ -546,27 +546,27 @@ impl ProviderScope {
         P: ReadableProvider,
         P::State: Clone,
     {
-        self.widget_ref().refresh(provider)
+        self.scope_ref().refresh(provider)
     }
 
     pub fn exists<P: ProviderBase>(&self, provider: &'static P) -> bool {
-        self.widget_ref().exists(provider)
+        self.scope_ref().exists(provider)
     }
 
     pub fn dispose_unused(&self) {
-        self.widget_ref().dispose_unused();
+        self.scope_ref().dispose_unused();
     }
 
     pub fn clear(&self) {
-        self.widget_ref().clear();
+        self.scope_ref().clear();
     }
 
     pub fn has_active_async_tasks(&self) -> bool {
-        self.widget_ref().has_active_async_tasks()
+        self.scope_ref().has_active_async_tasks()
     }
 
     pub fn active_async_task_count(&self) -> usize {
-        self.widget_ref().active_async_task_count()
+        self.scope_ref().active_async_task_count()
     }
 }
 

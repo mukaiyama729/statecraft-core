@@ -31,7 +31,7 @@ impl<P: 'static> Clone for FutureTarget<P> {
 impl<P: 'static> Copy for FutureTarget<P> {}
 
 /// Internal mutable access to a [`ProviderContainer`], abstracting direct `&mut ProviderContainer`
-/// borrows and scoped interior-mutability guards (`ProviderScope` / `WidgetRef`).
+/// borrows and scoped interior-mutability guards (`ProviderScope` / `ScopeRef`).
 #[doc(hidden)]
 pub enum ContainerBorrow<'a> {
     Direct(&'a mut ProviderContainer),

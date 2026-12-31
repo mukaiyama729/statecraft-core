@@ -50,7 +50,7 @@ statecraft-core = { path = "path/to/statecraft-core" }
 ベアメタルで複数ファイルに分割してデバイス同士を連携させる基本パターンです。
 
 - **入力側（`uart.rs`）**：`Consumer` は不要です。`REF` を `use` して状態を更新します。
-- **出力側（`devices.rs`）**：`Consumer`（`ConsumerWidget` または `REF.consumer`）で状態を `watch` し、変化時にハードウェア出力を自動更新します。
+- **出力側（`devices.rs`）**：`Consumer`（`Consumer` トレイトの実装または `REF.consumer`）で状態を `watch` し、変化時にハードウェア出力を自動更新します。
 - **ルート（`main.rs`）**：実体 `SCOPE` は非公開に隠蔽し、窓口 `pub static REF` だけを公開します。
 
 ```rust
@@ -124,13 +124,13 @@ pub mod devices {
         state::{MOTOR, MOTOR_WARNING, USB_CONNECTED},
     };
 
-    // パターンA：HAL ペリフェラルをフィールドに所有するデバイスは `ConsumerWidget`
+    // パターンA：HAL ペリフェラルをフィールドに所有するデバイスは `Consumer` トレイトを実装
     pub struct MotorPwmDevice {
         pub current_duty: u16,
     }
 
-    impl ConsumerWidget for MotorPwmDevice {
-        fn build(&mut self, cref: &mut ConsumerRef<'_>) {
+    impl Consumer for MotorPwmDevice {
+        fn update(&mut self, cref: &mut ConsumerRef<'_>) {
             // watch 対象が変わった瞬間に自動でここが再実行される
             let usb = cref.watch(&USB_CONNECTED);
             let rpm = cref.watch(&MOTOR);
@@ -139,7 +139,7 @@ pub mod devices {
     }
 
     // パターンB：シンプルな出力や表示はクロージャ版 `REF.consumer(|cref| ...)`
-    pub fn mount_oled() -> Consumer<'static, impl ConsumerWidget> {
+    pub fn mount_oled() -> ConsumerHandle<'static, impl Consumer> {
         REF.consumer(|cref| {
             let warning = cref.watch(&MOTOR_WARNING);
             let _ = warning; // draw_oled(warning);
@@ -153,7 +153,7 @@ pub mod devices {
 use statecraft_core::prelude::*;
 
 static SCOPE: StaticProviderScope = StaticProviderScope::new();
-pub static REF: WidgetRef<'static> = SCOPE.widget_ref();
+pub static REF: ScopeRef<'static> = SCOPE.scope_ref();
 
 fn main() {
     // 1. 出力デバイスの Consumer をマウント（生きている間ずっとリアルタイム同期）
@@ -169,7 +169,7 @@ fn main() {
     REF.set(&state::USB_CONNECTED, true);
     assert_eq!(pwm.with(|d| d.current_duty), 0);
 
-    // 4. Consumer を drop するだけで自動購読解除され、`auto_dispose` な状態も解放される
+    // 4. ConsumerHandle を drop するだけで自動購読解除され、`auto_dispose` な状態も解放される
     drop(oled);
     assert!(!REF.exists(&state::MOTOR_WARNING));
 }
@@ -373,8 +373,8 @@ impl UartTelemetry {
 
 | やりたいこと | 使うもの | 書き方 |
 | --- | --- | --- |
-| **状態を変更する・今だけ1回読む**<br>（UART 受信、ボタン処理、ADC 記録） | **`REF`** (`WidgetRef`) | 別ファイルで `use crate::REF;` して<br>`REF.set(&P, val)` / `REF.read(N.notifier()).act()` / `REF.read(&P)` |
-| **状態の変化に自動で追従させる**<br>（PWM 出力、LED、OLED 表示） | **`Consumer`** | `REF.mount(MyConsumerWidget)` または<br>`REF.consumer(\|cref\| { cref.watch(&P); ... })` |
+| **状態を変更する・今だけ1回読む**<br>（UART 受信、ボタン処理、ADC 記録） | **`REF`** (`ScopeRef`) | 別ファイルで `use crate::REF;` して<br>`REF.set(&P, val)` / `REF.read(N.notifier()).act()` / `REF.read(&P)` |
+| **状態の変化に自動で追従させる**<br>（PWM 出力、LED、OLED 表示） | **`Consumer`** (`ConsumerHandle`) | `REF.mount(MyConsumer)` または<br>`REF.consumer(\|cref\| { cref.watch(&P); ... })` |
 | **単発コールバック／非同期待機** | `listen` / `AsyncWatcher` | `REF.listen(&P, \|prev, next\| ...)` または<br>`let mut w = REF.watch_async(&P); w.next().await;` |
 
 ### `ConsumerRef`（`Consumer` 内で使えるメソッド）
@@ -599,13 +599,13 @@ mod tests {
 | `#[provider]` / `#[state_provider]`<br>`#[future_provider]` / `#[stream_provider]` | `auto_dispose`<br>`name = IDENT` | `#[provider(auto_dispose)]`<br>`#[state_provider(name = CFG_PORT)]` |
 | `#[notifier]` / `#[async_notifier]`<br>`#[stream_notifier]` | `provider [= IDENT]`<br>`init = CONST_EXPR`<br>`auto_dispose` | `#[notifier(provider = MOTOR)]`<br>`#[async_notifier(provider = IMU, init = Imu { bias: 10 })]` |
 
-#### `WidgetRef`（`REF`） / `ProviderScope` 主要メソッド
+#### `ScopeRef`（`REF`） / `ProviderScope` 主要メソッド
 
 | カテゴリ | メソッド | 概要 |
 | --- | --- | --- |
-| **静的配置・生成** | `StaticProviderScope::new()` + `SCOPE.widget_ref()` | `pub static REF: WidgetRef<'static>` を `const` 定義 |
+| **静的配置・生成** | `StaticProviderScope::new()` + `SCOPE.scope_ref()` | `pub static REF: ScopeRef<'static>` を `const` 定義 |
 | | `ProviderScope::new()` / `with_overrides(iter)` | テストやローカル用の独立スコープを生成 |
-| **Consumer** | `mount(widget)` / `consumer(\|cref\| ...)` | 状態変化に自動追従する `Consumer` をマウント（`Drop` で自動解除） |
+| **Consumer** | `mount(consumer)` / `consumer(\|cref\| ...)` | 状態変化に自動追従する `Consumer` をマウントし `ConsumerHandle` を返す（`Drop` で自動解除） |
 | **統一 `read`** | `read(&P)` / `try_read(&P)` | 状態値を取得 |
 | | `read(P.notifier())` | Notifier の専用操作ハンドルを取得 |
 | | `read(P.future()).await` | 非同期・ストリーム Provider の `Result<T, E>` 確定を待機 |

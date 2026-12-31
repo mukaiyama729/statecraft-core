@@ -282,7 +282,7 @@ impl Future for DriveOnce<'_> {
 pub(crate) enum FutureDriver<'a> {
     Container(&'a mut ProviderContainer),
     Scoped {
-        widget_ref: crate::scope::widget_ref::WidgetRef<'a>,
+        scope_ref: crate::scope::scope_ref::ScopeRef<'a>,
         subscription: Option<Subscription>,
         waker_slot: Rc<RefCell<Option<Waker>>>,
     },
@@ -307,12 +307,12 @@ impl<'a, P: 'static> ResolveFuture<'a, P> {
     }
 
     pub(crate) fn new_scoped(
-        widget_ref: crate::scope::widget_ref::WidgetRef<'a>,
+        scope_ref: crate::scope::scope_ref::ScopeRef<'a>,
         provider: &'static P,
     ) -> Self {
         Self {
             driver: FutureDriver::Scoped {
-                widget_ref,
+                scope_ref,
                 subscription: None,
                 waker_slot: Rc::new(RefCell::new(None)),
             },
@@ -348,13 +348,13 @@ where
                 }
             }
             FutureDriver::Scoped {
-                widget_ref,
+                scope_ref,
                 subscription,
                 waker_slot,
             } => {
                 *waker_slot.borrow_mut() = Some(cx.waker().clone());
 
-                let outcome = widget_ref.with_container_mut(|container| {
+                let outcome = scope_ref.with_container_mut(|container| {
                     match container.read_ref(provider) {
                         AsyncValue::Data(v) => return Poll::Ready(Ok(v.clone())),
                         AsyncValue::Error(e) => return Poll::Ready(Err(e.clone())),
@@ -388,7 +388,7 @@ where
                 if outcome.is_ready()
                     && let Some(sub) = subscription.take()
                 {
-                    widget_ref.unsubscribe(&sub);
+                    scope_ref.unsubscribe(&sub);
                 }
                 outcome
             }
@@ -399,13 +399,13 @@ where
 impl<P: 'static> Drop for ResolveFuture<'_, P> {
     fn drop(&mut self) {
         if let FutureDriver::Scoped {
-            widget_ref,
+            scope_ref,
             subscription,
             ..
         } = &mut self.driver
             && let Some(sub) = subscription.take()
         {
-            widget_ref.unsubscribe(&sub);
+            scope_ref.unsubscribe(&sub);
         }
     }
 }

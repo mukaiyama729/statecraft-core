@@ -32,9 +32,9 @@ flowchart TB
     end
 
     subgraph ScopeLayer["3. スコープ & Consumer 層 (ProviderScope / pub static REF)"]
-        WR["WidgetRef / REF (read / set / run イベントループ)"]
+        WR["ScopeRef / REF (read / set / run イベントループ)"]
         SE["ScopeEvents (dirty_consumers 集合 / pending_callbacks)"]
-        CS["Consumer / ConsumerWidget (PWM・GPIO・画面への自動同期)"]
+        CS["Consumer / ConsumerHandle (PWM・GPIO・画面への自動同期)"]
     end
 
     StaticDef -- "メモリアドレス = ProviderId" --> PM
@@ -151,7 +151,7 @@ stateDiagram-v2
 
 ### 5.2 2フェーズ・フラッシュ（`ScopeWriteGuard` と `BusyGuard`）
 
-`pub static REF: WidgetRef<'static> = SCOPE.widget_ref();` を別ファイルから直接 `use` して安全に呼び出せるよう、`ScopeInner` は内部アクセスをアトミックフラグ `BusyGuard`（`AtomicBool`）で保護したうえで、**「エンジンの更新（Phase 1）」と「Consumer・コールバックの実行（Phase 2）」を分離**しています。
+`pub static REF: ScopeRef<'static> = SCOPE.scope_ref();` を別ファイルから直接 `use` して安全に呼び出せるよう、`ScopeInner` は内部アクセスをアトミックフラグ `BusyGuard`（`AtomicBool`）で保護したうえで、**「エンジンの更新（Phase 1）」と「Consumer・コールバックの実行（Phase 2）」を分離**しています。
 
 ```mermaid
 sequenceDiagram
@@ -172,7 +172,7 @@ sequenceDiagram
     Note over Events,Dev: Phase 2: ScopeInner::flush() (コンテナ未借用・再入安全)
     loop キューが空になるまで
         Events->>App: 1. pending_callbacks 実行 (内部からの REF 再入OK)
-        Events->>Dev: 2. dirty_consumers から取り出して Consumer::build 実行
+        Events->>Dev: 2. dirty_consumers から取り出して Consumer::update 実行
         Dev->>Engine: watch / select の瞬間だけ短時間ロックして最新値取得
         Events->>Engine: 3. ランナー未接続なら即実行可能な非同期タスクを1ラウンド進行
     end
@@ -185,8 +185,8 @@ sequenceDiagram
 
 ### 5.3 オーバーラップ購読張り替えと `Drop` 自動解放
 
-`Consumer` の再ビルド時（`ConsumerNode::rebuild`）には、**①旧購読リストを退避（まだ解除しない）→ ②`build` を実行して新購読を登録 → ③最後に旧購読を一括 `unsubscribe`** という順序を取ります。
-これにより、継続して `watch` している `auto_dispose` Provider のリスナー数が一瞬 `0` になって誤破棄されるのを防ぎつつ、分岐変更で使われなくなった Provider だけを即座に解放します。また、`Consumer` ハンドル自体が `Drop` されると全購読が解除され、関連する `auto_dispose` 状態が連鎖解放されます。
+`Consumer` の更新時（`ConsumerNode::update`）には、**①旧購読リストを退避（まだ解除しない）→ ②`update` を実行して新購読を登録 → ③最後に旧購読を一括 `unsubscribe`** という順序を取ります。
+これにより、継続して `watch` している `auto_dispose` Provider のリスナー数が一瞬 `0` になって誤破棄されるのを防ぎつつ、分岐変更で使われなくなった Provider だけを即座に解放します。また、`ConsumerHandle` 自体が `Drop` されると全購読が解除され、関連する `auto_dispose` 状態が連鎖解放されます。
 
 ---
 
@@ -218,4 +218,4 @@ sequenceDiagram
 | **依存参照・グラフ** | `src/reference/provider_ref.rs`, `src/dependency/{graph,edge}.rs` | `Ref`（`watch` / `select` / `read`）、双方向依存グラフ、循環検出 |
 | **要素・更新エンジン** | `src/element/{element,erased}.rs`, `src/container/{engine,provider_container}.rs` | 型消去 `ProviderElement<T>`、`Dirty`/`Check` 解決、`auto_dispose` 連鎖解放 |
 | **非同期・購読** | `src/async_support/{driver,stream,async_value}.rs`, `src/subscription/{subscription_store,watcher}.rs` | `AsyncTaskDriver`（`Waker` 起床・世代管理）、`StreamEmitter`、`AsyncWatcher` |
-| **スコープ & Consumer** | `src/scope/{provider_scope,widget_ref,consumer}.rs` | `ProviderScope`、`pub static REF`、`RunAsync`、2フェーズ同期、`Consumer` |
+| **スコープ & Consumer** | `src/scope/{provider_scope,scope_ref,consumer}.rs` | `ProviderScope`、`ScopeRef`（`pub static REF`）、`RunAsync`、2フェーズ同期、`Consumer` / `ConsumerHandle` |

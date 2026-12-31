@@ -78,7 +78,7 @@ fn diagnostic_status(ref_: &mut Ref) -> &'static str {
     }
 }
 
-/// Hardware device driver implemented as a Riverpod-style `ConsumerWidget`.
+/// Hardware device driver implemented as a stateful `Consumer`.
 /// Does not know about any global container/scope; only uses `ConsumerRef`.
 struct MotorPwmConsumer {
     applied_duty: u16,
@@ -94,8 +94,8 @@ impl MotorPwmConsumer {
     }
 }
 
-impl ConsumerWidget for MotorPwmConsumer {
-    fn build(&mut self, ref_: &mut ConsumerRef<'_>) {
+impl Consumer for MotorPwmConsumer {
+    fn update(&mut self, ref_: &mut ConsumerRef<'_>) {
         self.update_count += 1;
         let locked = ref_.watch(&SAFETY_INTERLOCK);
         let rpm = ref_.watch(&MOTOR);
@@ -104,11 +104,11 @@ impl ConsumerWidget for MotorPwmConsumer {
 }
 
 #[test]
-fn consumer_widget_and_closure_consumer_auto_update_and_auto_dispose_on_drop() {
+fn consumer_and_closure_consumer_auto_update_and_auto_dispose_on_drop() {
     let scope = ProviderScope::new();
-    let ref_ = scope.widget_ref();
+    let ref_ = scope.scope_ref();
 
-    let pwm_consumer = ref_.mount(MotorPwmConsumer::new());
+    let pwm_consumer: ConsumerHandle<'_, MotorPwmConsumer> = ref_.mount(MotorPwmConsumer::new());
     assert_eq!(pwm_consumer.with(|d| (d.applied_duty, d.update_count)), (0, 1));
 
     let oled_log = Rc::new(RefCell::new(Vec::new()));
@@ -145,9 +145,9 @@ fn consumer_widget_and_closure_consumer_auto_update_and_auto_dispose_on_drop() {
 mod bare_metal_app {
     use statecraft_core::prelude::*;
 
-    // Private root scope + exported `pub static REF: WidgetRef<'static>` for other files/modules!
+    // Private root scope + exported `pub static REF: ScopeRef<'static>` for other files/modules!
     static SCOPE: StaticProviderScope = StaticProviderScope::new();
-    pub static REF: WidgetRef<'static> = SCOPE.widget_ref();
+    pub static REF: ScopeRef<'static> = SCOPE.scope_ref();
 
     pub fn setup_overrides() {
         SCOPE.override_providers([super::BATTERY_MV.override_with_value(3800)]);
@@ -172,7 +172,7 @@ mod uart_service_file {
 }
 
 #[test]
-fn static_widget_ref_can_be_imported_across_modules_and_supports_reentrant_listeners() {
+fn static_scope_ref_can_be_imported_across_modules_and_supports_reentrant_listeners() {
     use bare_metal_app::REF;
 
     bare_metal_app::setup_overrides();
@@ -224,7 +224,7 @@ fn consumer_diamond_dependency_rebuilds_glitch_free_once_per_mutation() {
 }
 
 #[test]
-fn widget_ref_reads_future_target_without_blocking_mutations() {
+fn scope_ref_reads_future_target_without_blocking_mutations() {
     #[state_provider]
     fn ch() -> u16 {
         4
@@ -247,7 +247,7 @@ fn widget_ref_reads_future_target_without_blocking_mutations() {
     }
 
     let scope = ProviderScope::new();
-    let ref_ = scope.widget_ref();
+    let ref_ = scope.scope_ref();
 
     let mut fut = ref_.read(ASYNC_READING.future());
     // While `fut` exists, `ref_` can still inspect or mutate state because borrow is per-poll!
@@ -371,7 +371,7 @@ fn background_run_loop_sleeps_until_spawn_or_hardware_waker_and_updates_consumer
     });
 
     let scope = ProviderScope::new();
-    let ref_ = scope.widget_ref();
+    let ref_ = scope.scope_ref();
 
     // 1. Start `ref_.run()` (simulating `#[embassy_executor::task] async fn runner() { REF.run().await }`).
     //    With 0 active tasks, it immediately sleeps (`Poll::Pending`).

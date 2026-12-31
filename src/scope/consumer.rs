@@ -5,7 +5,7 @@ use crate::{
     provider::base::{ProviderId, ReadableProvider},
     scope::{
         provider_scope::ScopeInner,
-        widget_ref::{ScopeReadTarget, WidgetRef},
+        scope_ref::{ScopeReadTarget, ScopeRef},
     },
     subscription::Subscription,
 };
@@ -13,15 +13,16 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct ConsumerId(pub(crate) u64);
 
-/// Trait implemented by stateful device/view consumers (equivalent to Riverpod's `ConsumerWidget`).
+/// Trait implemented by stateful reactive consumers (e.g., hardware output drivers or views).
 ///
 /// Implement this on device controllers (e.g., PWM motor output, LED status driver, OLED display)
-/// so their `build` method runs automatically whenever watched providers change.
-pub trait ConsumerWidget: 'static {
-    fn build(&mut self, ref_: &mut ConsumerRef<'_>);
+/// so their [`update`](Consumer::update) method runs automatically whenever watched providers change.
+pub trait Consumer: 'static {
+    fn update(&mut self, ref_: &mut ConsumerRef<'_>);
 }
 
-/// Wrapper produced by [`ProviderScope::consumer`] / [`WidgetRef::consumer`] for closure consumers.
+/// Wrapper produced by [`ProviderScope::consumer`](crate::scope::ProviderScope::consumer) /
+/// [`ScopeRef::consumer`] for closure consumers.
 pub struct ClosureConsumer<F>(F);
 
 impl<F> ClosureConsumer<F> {
@@ -30,18 +31,18 @@ impl<F> ClosureConsumer<F> {
     }
 }
 
-impl<F> ConsumerWidget for ClosureConsumer<F>
+impl<F> Consumer for ClosureConsumer<F>
 where
     F: FnMut(&mut ConsumerRef<'_>) + 'static,
 {
-    fn build(&mut self, ref_: &mut ConsumerRef<'_>) {
+    fn update(&mut self, ref_: &mut ConsumerRef<'_>) {
         (self.0)(ref_);
     }
 }
 
-/// Reactive reference passed to [`ConsumerWidget::build`] and `scope.consumer(|ref_| ...)`.
+/// Reactive reference passed to [`Consumer::update`] and `scope.consumer(|ref_| ...)`.
 ///
-/// Tracks `watch`, `watch_with`, `select`, and `listen` calls during `build`, automatically
+/// Tracks `watch`, `watch_with`, `select`, and `listen` calls during `update`, automatically
 /// re-running the consumer when watched dependencies change and cleaning up stale subscriptions.
 pub struct ConsumerRef<'a> {
     scope: &'a ScopeInner,
@@ -64,9 +65,9 @@ impl<'a> ConsumerRef<'a> {
         self.subscriptions
     }
 
-    /// Returns a lightweight `Copy` [`WidgetRef`] for imperative reads/actions.
-    pub const fn widget_ref(&self) -> WidgetRef<'a> {
-        WidgetRef { scope: self.scope }
+    /// Returns a lightweight `Copy` [`ScopeRef`] for imperative reads/actions.
+    pub const fn scope_ref(&self) -> ScopeRef<'a> {
+        ScopeRef { scope: self.scope }
     }
 
     fn subscribe_unconditional<P: ReadableProvider>(&mut self, provider: &'static P) {
@@ -85,7 +86,7 @@ impl<'a> ConsumerRef<'a> {
         self.subscriptions.push(sub);
     }
 
-    /// Reads `provider` and subscribes this consumer to automatically rebuild whenever `provider` changes.
+    /// Reads `provider` and subscribes this consumer to automatically update whenever `provider` changes.
     pub fn watch<P>(&mut self, provider: &'static P) -> P::State
     where
         P: ReadableProvider,
@@ -106,7 +107,7 @@ impl<'a> ConsumerRef<'a> {
         f(container.read_ref(provider))
     }
 
-    /// Watches only a projected slice computed from `provider`, rebuilding this consumer only when
+    /// Watches only a projected slice computed from `provider`, updating this consumer only when
     /// `selector(&state)` changes (`PartialEq`).
     pub fn select<P, S, F>(&mut self, provider: &'static P, selector: F) -> S
     where
@@ -129,8 +130,8 @@ impl<'a> ConsumerRef<'a> {
         selected
     }
 
-    /// Attaches a side-effect callback scoped to this consumer's current build lifecycle
-    /// (automatically unsubscribed on rebuild or when the consumer is dropped).
+    /// Attaches a side-effect callback scoped to this consumer's current update lifecycle
+    /// (automatically unsubscribed on subsequent updates or when the consumer handle is dropped).
     pub fn listen<P, F>(&mut self, provider: &'static P, mut callback: F)
     where
         P: ReadableProvider,
@@ -161,7 +162,7 @@ impl<'a> ConsumerRef<'a> {
 
     /// Reads `&PROVIDER`, `PROVIDER.notifier()`, or `PROVIDER.future()` without subscribing this consumer.
     pub fn read<T: ScopeReadTarget>(&self, target: T) -> T::Output<'a> {
-        self.widget_ref().read(target)
+        self.scope_ref().read(target)
     }
 
     /// Borrows a provider's cached value without subscribing this consumer and without cloning.
@@ -170,38 +171,38 @@ impl<'a> ConsumerRef<'a> {
         P: ReadableProvider,
         F: FnOnce(&P::State) -> R,
     {
-        self.widget_ref().with_ref(provider, f)
+        self.scope_ref().with_ref(provider, f)
     }
 }
 
 pub(crate) trait ErasedConsumer {
-    fn rebuild(&mut self, scope: &ScopeInner);
+    fn update(&mut self, scope: &ScopeInner);
     fn take_subscriptions(&mut self) -> Vec<Subscription>;
 }
 
-pub(crate) struct ConsumerNode<W> {
+pub(crate) struct ConsumerNode<C> {
     id: ConsumerId,
-    widget: W,
+    consumer: C,
     subscriptions: Vec<Subscription>,
 }
 
-impl<W: ConsumerWidget> ConsumerNode<W> {
-    pub(crate) const fn new(id: ConsumerId, widget: W) -> Self {
+impl<C: Consumer> ConsumerNode<C> {
+    pub(crate) const fn new(id: ConsumerId, consumer: C) -> Self {
         Self {
             id,
-            widget,
+            consumer,
             subscriptions: Vec::new(),
         }
     }
 }
 
-impl<W: ConsumerWidget> ErasedConsumer for ConsumerNode<W> {
-    fn rebuild(&mut self, scope: &ScopeInner) {
-        // Keep `old_subs` alive while running `build` so still-watched `auto_dispose` providers
-        // never drop to 0 listeners mid-rebuild; unsubscribe stale edges immediately afterward.
+impl<C: Consumer> ErasedConsumer for ConsumerNode<C> {
+    fn update(&mut self, scope: &ScopeInner) {
+        // Keep `old_subs` alive while running `update` so still-watched `auto_dispose` providers
+        // never drop to 0 listeners mid-update; unsubscribe stale edges immediately afterward.
         let old_subs = core::mem::take(&mut self.subscriptions);
         let mut cref = ConsumerRef::new(scope, self.id);
-        self.widget.build(&mut cref);
+        self.consumer.update(&mut cref);
         self.subscriptions = cref.into_subscriptions();
 
         if !old_subs.is_empty() {
@@ -218,53 +219,53 @@ impl<W: ConsumerWidget> ErasedConsumer for ConsumerNode<W> {
     }
 }
 
-/// Handle to a mounted reactive consumer.
+/// Handle to a mounted reactive [`Consumer`].
 ///
 /// Dropping this handle automatically unsubscribes all providers watched or listened to by the
 /// consumer, cascading `auto_dispose` cleanup without manual `unsubscribe` calls.
-pub struct Consumer<'a, W> {
+pub struct ConsumerHandle<'a, C> {
     scope: &'a ScopeInner,
     id: ConsumerId,
-    node: Rc<RefCell<ConsumerNode<W>>>,
+    node: Rc<RefCell<ConsumerNode<C>>>,
 }
 
-impl<'a, W> Consumer<'a, W> {
+impl<'a, C> ConsumerHandle<'a, C> {
     pub(crate) fn new(
         scope: &'a ScopeInner,
         id: ConsumerId,
-        node: Rc<RefCell<ConsumerNode<W>>>,
+        node: Rc<RefCell<ConsumerNode<C>>>,
     ) -> Self {
         Self { scope, id, node }
     }
 
-    /// Inspects the mounted `ConsumerWidget` instance (e.g., to read a device's hardware state in tests).
+    /// Inspects the mounted [`Consumer`] instance (e.g., to read a device's hardware state in tests).
     pub fn with<R, F>(&self, f: F) -> R
     where
-        F: FnOnce(&W) -> R,
+        F: FnOnce(&C) -> R,
     {
         let borrow = self.node.borrow();
-        f(&borrow.widget)
+        f(&borrow.consumer)
     }
 
-    /// Mutably accesses the mounted `ConsumerWidget` instance.
+    /// Mutably accesses the mounted [`Consumer`] instance.
     pub fn with_mut<R, F>(&self, f: F) -> R
     where
-        F: FnOnce(&mut W) -> R,
+        F: FnOnce(&mut C) -> R,
     {
         let mut borrow = self.node.borrow_mut();
-        f(&mut borrow.widget)
+        f(&mut borrow.consumer)
     }
 }
 
-impl<W: ConsumerWidget> Consumer<'_, W> {
-    /// Forces an immediate rebuild of this consumer.
-    pub fn rebuild(&self) {
-        self.node.borrow_mut().rebuild(self.scope);
+impl<C: Consumer> ConsumerHandle<'_, C> {
+    /// Forces an immediate update of this consumer.
+    pub fn update(&self) {
+        self.node.borrow_mut().update(self.scope);
         self.scope.flush();
     }
 }
 
-impl<W> Drop for Consumer<'_, W> {
+impl<C> Drop for ConsumerHandle<'_, C> {
     fn drop(&mut self) {
         self.scope.unmount_consumer(self.id);
     }
