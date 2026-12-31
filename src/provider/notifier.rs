@@ -1,9 +1,12 @@
 use crate::{
-    container::provider_container::{ContainerError, ProviderContainer},
+    container::provider_container::ContainerError,
     provider::{
-        base::{NotifierReadable, ProviderMeta, ReadableProvider},
-        common_macros::{impl_notifier_context_common, impl_provider_common},
+        base::{ProviderMeta, ReadableProvider},
+        common_macros::{
+            impl_notifier_context_common, impl_notifier_provider_ext, impl_provider_common,
+        },
         functional::Comparator,
+        selector::ContainerBorrow,
     },
     reference::provider_ref::Ref,
 };
@@ -20,7 +23,7 @@ pub trait Notifier: Send + Sync + 'static + Sized {
 
 /// Context passed to `Notifier` mutation methods.
 pub struct NotifierContext<'a, N: Notifier> {
-    container: &'a mut ProviderContainer,
+    container: ContainerBorrow<'a>,
     provider: &'static NotifierProvider<N>,
 }
 
@@ -96,13 +99,10 @@ impl<N: Notifier> NotifierProvider<N> {
             comparator,
         }
     }
-
-    pub const fn logic(&self) -> &N {
-        &self.notifier
-    }
 }
 
 impl_provider_common!(NotifierProvider<N: Notifier>, state = N::State);
+impl_notifier_provider_ext!(NotifierProvider<N: Notifier>, ctx_ty = NotifierContext);
 
 impl<N: Notifier> ReadableProvider for NotifierProvider<N> {
     fn create_state(&'static self, ref_: &mut Ref<'_>) -> Result<Self::State, ContainerError> {
@@ -111,13 +111,5 @@ impl<N: Notifier> ReadableProvider for NotifierProvider<N> {
 
     fn should_notify(&'static self, previous: &Self::State, next: &Self::State) -> bool {
         (self.comparator)(previous, next)
-    }
-}
-
-impl<N: Notifier> NotifierReadable for NotifierProvider<N> {
-    type Handle<'a> = N::Handle<'a>;
-
-    fn create_handle<'a>(&'static self, container: &'a mut ProviderContainer) -> Self::Handle<'a> {
-        N::make_handle(NotifierContext::new(container, self))
     }
 }

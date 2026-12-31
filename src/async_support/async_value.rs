@@ -78,6 +78,7 @@ impl<T, E> AsyncValue<T, E> {
     }
 }
 
+#[allow(clippy::derivable_impls)] // Manual impl avoids requiring `T: Default` and `E: Default`.
 impl<T, E> Default for AsyncValue<T, E> {
     fn default() -> Self {
         Self::Loading

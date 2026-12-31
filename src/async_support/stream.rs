@@ -170,7 +170,9 @@ pub fn stream_from_parts<T: 'static, E: 'static>(
     })
 }
 
-pub(crate) fn new_emitter_pair<T, E>() -> (StreamEmitter<T, E>, Rc<RefCell<VecDeque<Result<T, E>>>>)
+pub(crate) type EmitterQueue<T, E> = Rc<RefCell<VecDeque<Result<T, E>>>>;
+
+pub(crate) fn new_emitter_pair<T, E>() -> (StreamEmitter<T, E>, EmitterQueue<T, E>)
 {
     let queue = Rc::new(RefCell::new(VecDeque::new()));
     (
@@ -182,7 +184,7 @@ pub(crate) fn new_emitter_pair<T, E>() -> (StreamEmitter<T, E>, Rc<RefCell<VecDe
 }
 
 pub(crate) fn box_emitter_stream<T: 'static, E: 'static>(
-    queue: Rc<RefCell<VecDeque<Result<T, E>>>>,
+    queue: EmitterQueue<T, E>,
     producer: BoxFuture<()>,
 ) -> BoxStream<Result<T, E>> {
     Box::pin(EmitterStream {

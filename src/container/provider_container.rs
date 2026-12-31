@@ -6,8 +6,9 @@ use crate::{
     dependency::graph::DependencyGraph,
     element::element::ElementStatus,
     provider::{
-        base::{NotifierReadable, ProviderBase, ProviderId, ReadableProvider},
+        base::{ProviderBase, ProviderId, ReadableProvider},
         override_provider::ProviderOverride,
+        selector::ContainerReadTarget,
         state::StateProvider,
     },
     subscription::subscription_store::SubscriptionStore,
@@ -67,19 +68,10 @@ impl ProviderContainer {
         let _ = self.flush_reactive_updates();
     }
 
-    /// Reads and clones a provider's value, initializing or rebuilding it if needed.
-    pub fn read<P>(&mut self, provider: &'static P) -> P::State
-    where
-        P: ReadableProvider,
-        P::State: Clone,
-    {
-        self.try_read(provider).unwrap_or_else(|err| {
-            panic!(
-                "ProviderContainer::read failed for `{}`: {:?}",
-                provider.name(),
-                err
-            )
-        })
+    /// Reads a provider's value (`&PROVIDER`), notifier handle (`PROVIDER.notifier()`),
+    /// or resolution future (`PROVIDER.future()`).
+    pub fn read<T: ContainerReadTarget>(&mut self, target: T) -> T::Output<'_> {
+        target.read_from_container(self)
     }
 
     /// Borrows a provider's cached value without cloning, initializing or rebuilding it if needed.
@@ -101,7 +93,7 @@ impl ProviderContainer {
         P: ReadableProvider,
         P::State: Clone,
     {
-        self.try_read_ref(provider).map(Clone::clone)
+        self.try_read_ref(provider).cloned()
     }
 
     pub fn try_read_ref<P>(&mut self, provider: &'static P) -> Result<&P::State, ContainerError>
@@ -169,11 +161,6 @@ impl ProviderContainer {
         F: FnOnce(&mut T) -> R,
     {
         self.try_update_provider_state(provider, updater)
-    }
-
-    /// Returns a typed handle to a `NotifierProvider`, `AsyncNotifierProvider`, or `StreamNotifierProvider`.
-    pub fn notifier<P: NotifierReadable>(&mut self, provider: &'static P) -> P::Handle<'_> {
-        provider.create_handle(self)
     }
 
     /// Disposes all currently unused `auto_dispose` providers (0 listeners, 0 dependents, not `keep_alive`).

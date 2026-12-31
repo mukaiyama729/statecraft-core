@@ -47,7 +47,7 @@ impl<'a> Ref<'a> {
         P: ReadableProvider,
         P::State: Clone,
     {
-        self.try_watch_ref(provider).map(Clone::clone)
+        self.try_watch_ref(provider).cloned()
     }
 
     pub fn try_watch_ref<P>(&mut self, provider: &'static P) -> Result<&P::State, ContainerError>
@@ -122,7 +122,7 @@ impl<'a> Ref<'a> {
         P: ReadableProvider,
         P::State: Clone,
     {
-        self.try_read_ref(provider).map(Clone::clone)
+        self.try_read_ref(provider).cloned()
     }
 
     pub fn try_read_ref<P>(&mut self, provider: &'static P) -> Result<&P::State, ContainerError>

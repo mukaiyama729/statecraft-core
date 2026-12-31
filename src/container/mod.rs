@@ -2,8 +2,8 @@ pub mod async_ops;
 pub(crate) mod engine;
 pub mod error;
 pub mod listen_ops;
-pub mod pointer;
-pub mod pointer_manager;
+pub(crate) mod pointer;
+pub(crate) mod pointer_manager;
 pub mod provider_container;
 
 pub use async_ops::{DriveOnce, ResolveFuture};

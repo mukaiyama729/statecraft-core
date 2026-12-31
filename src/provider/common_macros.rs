@@ -64,7 +64,7 @@ macro_rules! impl_provider_common {
     };
 }
 
-/// Generates `override_with_data` for providers whose state is `AsyncValue<Data, Error>`.
+/// Generates `.future()` and `override_with_data` for providers whose state is `AsyncValue<Data, Error>`.
 macro_rules! impl_async_override_data {
     (
         $ty:ident < $( $param:ident $( : $bound:path )? ),+ > ,
@@ -75,6 +75,11 @@ macro_rules! impl_async_override_data {
         where
             $( $param : 'static ),+
         {
+            /// Returns a selector for awaiting the resolved `Result<T, E>` via `read(PROVIDER.future()).await`.
+            pub const fn future(&'static self) -> $crate::provider::selector::FutureTarget<Self> {
+                $crate::provider::selector::FutureTarget(self)
+            }
+
             pub fn override_with_data(
                 &'static self,
                 data: $data_ty,
@@ -84,6 +89,36 @@ macro_rules! impl_async_override_data {
                 $err_ty: Clone,
             {
                 self.override_with_value($crate::async_support::AsyncValue::Data(data))
+            }
+        }
+    };
+}
+
+/// Generates `.logic()`, `.notifier()`, and `impl NotifierReadable` shared across all notifier providers.
+macro_rules! impl_notifier_provider_ext {
+    (
+        $provider_ty:ident < $param:ident : $notifier_trait:path > ,
+        ctx_ty = $ctx_ty:ident
+    ) => {
+        impl<$param: $notifier_trait> $provider_ty<$param> {
+            pub const fn logic(&self) -> &$param {
+                &self.notifier
+            }
+
+            /// Returns a selector for accessing the typed notifier handle via `read(PROVIDER.notifier())`.
+            pub const fn notifier(&'static self) -> $crate::provider::selector::NotifierTarget<Self> {
+                $crate::provider::selector::NotifierTarget(self)
+            }
+        }
+
+        impl<$param: $notifier_trait> $crate::provider::base::NotifierReadable for $provider_ty<$param> {
+            type Handle<'a> = $param::Handle<'a>;
+
+            fn create_handle<'a>(
+                &'static self,
+                container: $crate::provider::selector::ContainerBorrow<'a>,
+            ) -> Self::Handle<'a> {
+                $param::make_handle($ctx_ty::new(container, self))
             }
         }
     };
@@ -99,7 +134,7 @@ macro_rules! impl_notifier_context_common {
     ) => {
         impl<'a, N: $notifier_trait> $ctx_ty<'a, N> {
             pub(crate) fn new(
-                container: &'a mut $crate::container::provider_container::ProviderContainer,
+                container: $crate::provider::selector::ContainerBorrow<'a>,
                 provider: &'static $provider_ty<N>,
             ) -> Self {
                 Self {
@@ -117,25 +152,24 @@ macro_rules! impl_notifier_context_common {
             }
 
             pub fn container(&self) -> &$crate::container::provider_container::ProviderContainer {
-                self.container
+                &self.container
             }
 
             pub fn container_mut(
                 &mut self,
             ) -> &mut $crate::container::provider_container::ProviderContainer {
-                self.container
+                &mut self.container
             }
 
             pub fn state(&mut self) -> &$state_ty {
                 self.container.read_ref(self.provider)
             }
 
-            pub fn read<P>(&mut self, other: &'static P) -> P::State
-            where
-                P: $crate::provider::base::ReadableProvider,
-                P::State: Clone,
-            {
-                self.container.read(other)
+            pub fn read<T: $crate::provider::selector::ContainerReadTarget>(
+                &mut self,
+                target: T,
+            ) -> T::Output<'_> {
+                self.container.read(target)
             }
 
             pub fn read_ref<P>(&mut self, other: &'static P) -> &P::State
@@ -153,5 +187,6 @@ macro_rules! impl_notifier_context_common {
 }
 
 pub(crate) use {
-    impl_async_override_data, impl_notifier_context_common, impl_provider_common,
+    impl_async_override_data, impl_notifier_context_common, impl_notifier_provider_ext,
+    impl_provider_common,
 };

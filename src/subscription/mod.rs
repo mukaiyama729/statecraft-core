@@ -1,6 +1,7 @@
-pub mod listener;
+pub(crate) mod listener;
+#[allow(clippy::module_inception)]
 pub mod subscription;
-pub mod subscription_store;
+pub(crate) mod subscription_store;
 pub mod watcher;
 
 pub use subscription::{Subscription, SubscriptionId};

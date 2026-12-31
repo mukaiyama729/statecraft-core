@@ -1,5 +1,5 @@
 use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
-use core::task::{Context, Poll};
+use core::task::{Context, Poll, Waker};
 
 use crate::{
     async_support::{
@@ -76,10 +76,15 @@ struct TaskEntry {
 /// Embedded single-threaded async task driver owned by `ProviderContainer`.
 ///
 /// Tracks in-flight `Future`s and `PollStream`s per `ProviderId` with generation counters
-/// so invalidated, rebuilt, or disposed providers immediately cancel stale async work.
+/// so invalidated, rebuilt, or disposed providers immediately cancel stale async work,
+/// and automatically wakes any attached `REF.run().await` background event loop when new
+/// tasks are spawned.
 pub(crate) struct AsyncTaskDriver {
     next_generation: u64,
     tasks: BTreeMap<ProviderId, TaskEntry>,
+    runner_waker: Option<Waker>,
+    has_runner: bool,
+    newly_spawned: bool,
 }
 
 impl AsyncTaskDriver {
@@ -87,6 +92,42 @@ impl AsyncTaskDriver {
         Self {
             next_generation: 1,
             tasks: BTreeMap::new(),
+            runner_waker: None,
+            has_runner: false,
+            newly_spawned: false,
+        }
+    }
+
+    pub(crate) fn set_runner_active(&mut self, active: bool) {
+        self.has_runner = active;
+        if !active {
+            self.runner_waker = None;
+        }
+    }
+
+    pub(crate) fn has_runner(&self) -> bool {
+        self.has_runner
+    }
+
+    pub(crate) fn register_runner_waker(&mut self, waker: &Waker) {
+        match &mut self.runner_waker {
+            Some(existing) if existing.will_wake(waker) => {}
+            slot => *slot = Some(waker.clone()),
+        }
+    }
+
+    pub(crate) fn has_newly_spawned(&self) -> bool {
+        self.newly_spawned
+    }
+
+    pub(crate) fn clear_newly_spawned(&mut self) {
+        self.newly_spawned = false;
+    }
+
+    fn notify_spawned(&mut self) {
+        self.newly_spawned = true;
+        if let Some(waker) = self.runner_waker.take() {
+            waker.wake();
         }
     }
 
@@ -103,6 +144,7 @@ impl AsyncTaskDriver {
                 task: Box::new(FutureTask { id, future }),
             },
         );
+        self.notify_spawned();
     }
 
     pub(crate) fn spawn_stream<T: 'static, E: 'static>(
@@ -118,6 +160,7 @@ impl AsyncTaskDriver {
                 task: Box::new(StreamTask { id, stream }),
             },
         );
+        self.notify_spawned();
     }
 
     pub(crate) fn cancel(&mut self, id: ProviderId) -> bool {
@@ -126,6 +169,7 @@ impl AsyncTaskDriver {
 
     pub(crate) fn clear(&mut self) {
         self.tasks.clear();
+        self.newly_spawned = false;
     }
 
     pub(crate) fn len(&self) -> usize {

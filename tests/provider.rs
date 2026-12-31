@@ -26,7 +26,7 @@ fn notifier_preserves_logic_and_exposes_riverpod_style_handle() {
         NotifierProvider::new("battery_notifier", BatteryLogic { drain: 10 });
 
     let mut container = ProviderContainer::new();
-    container.notifier(&BATTERY_NOTIFIER).tick();
+    container.read(BATTERY_NOTIFIER.notifier()).tick();
 
     assert_eq!(container.read(&BATTERY_NOTIFIER), 72);
     assert_eq!(BATTERY_NOTIFIER.logic().drain, 10);

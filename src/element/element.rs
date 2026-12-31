@@ -24,12 +24,6 @@ pub enum UpdateKind {
     Unchanged,
 }
 
-#[allow(dead_code)]
-pub struct Update<T> {
-    pub kind: UpdateKind,
-    pub previous: Option<T>,
-}
-
 pub(crate) trait ElementSpec<T: 'static>: Send + Sync {
     fn create(&'static self, ref_: &mut Ref<'_>) -> Result<T, ContainerError>;
     fn should_notify(&'static self, previous: &T, next: &T) -> bool;

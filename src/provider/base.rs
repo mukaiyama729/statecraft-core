@@ -82,12 +82,13 @@ pub trait ReadableProvider: ProviderBase {
 }
 
 /// Implemented by `NotifierProvider`, `AsyncNotifierProvider`, and `StreamNotifierProvider`
-/// so `container.notifier(&PROVIDER)` works uniformly across synchronous, async, and stream notifiers.
+/// so `read(PROVIDER.notifier())` works uniformly across synchronous, async, and stream notifiers.
 pub trait NotifierReadable: ReadableProvider {
     type Handle<'a>;
 
+    #[doc(hidden)]
     fn create_handle<'a>(
         &'static self,
-        container: &'a mut crate::container::provider_container::ProviderContainer,
+        container: crate::provider::selector::ContainerBorrow<'a>,
     ) -> Self::Handle<'a>;
 }

@@ -1,5 +1,8 @@
-use alloc::{boxed::Box, collections::BTreeMap, rc::Rc, vec::Vec};
-use core::any::Any;
+use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
+use core::{
+    any::Any,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use crate::{
     container::provider_container::ContainerError,
@@ -12,9 +15,25 @@ use crate::{
 
 type ListenerMap = BTreeMap<SubscriptionId, Box<dyn ErasedListener>>;
 
+static NEXT_STORE_ID: AtomicUsize = AtomicUsize::new(1);
+
+fn alloc_store_id() -> usize {
+    #[cfg(target_has_atomic = "ptr")]
+    let id = NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed);
+
+    #[cfg(not(target_has_atomic = "ptr"))]
+    let id = {
+        let cur = NEXT_STORE_ID.load(Ordering::Relaxed);
+        NEXT_STORE_ID.store(cur.wrapping_add(1), Ordering::Relaxed);
+        cur
+    };
+
+    if id == 0 { 1 } else { id }
+}
+
 pub(crate) struct SubscriptionStore {
     next_id: u64,
-    owner: Option<Rc<()>>,
+    store_id: usize,
     listeners: BTreeMap<ProviderId, ListenerMap>,
 }
 
@@ -22,7 +41,7 @@ impl SubscriptionStore {
     pub(crate) const fn new() -> Self {
         Self {
             next_id: 0u64,
-            owner: None,
+            store_id: 0,
             listeners: BTreeMap::new(),
         }
     }
@@ -43,6 +62,10 @@ impl SubscriptionStore {
             .checked_add(1)
             .ok_or(ContainerError::SubscriptionIdExhausted)?;
 
+        if self.store_id == 0 {
+            self.store_id = alloc_store_id();
+        }
+
         if let Some(value) = initial {
             callback(None, value);
         }
@@ -53,9 +76,7 @@ impl SubscriptionStore {
             .entry(provider_id)
             .or_default()
             .insert(id, Box::new(listener));
-        let owner = self.owner.get_or_insert_with(|| Rc::new(()));
-        let subscription = Subscription::new(id, provider_id, Rc::downgrade(owner));
-        Ok(subscription)
+        Ok(Subscription::new(id, provider_id, self.store_id))
     }
 
     pub fn notify<T: 'static>(
@@ -80,11 +101,7 @@ impl SubscriptionStore {
     }
 
     pub(crate) fn remove(&mut self, subscription: &Subscription) -> bool {
-        let Some(owner) = self.owner.as_ref() else {
-            return false;
-        };
-
-        if !subscription.belongs_to(owner) {
+        if !subscription.belongs_to(self.store_id) {
             return false;
         }
 

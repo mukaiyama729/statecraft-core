@@ -6,14 +6,16 @@ use crate::{
         async_value::AsyncValue,
         stream::{BoxStream, StreamEmitter, async_stream},
     },
-    container::provider_container::{ContainerError, ProviderContainer},
+    container::provider_container::ContainerError,
     provider::{
-        base::{NotifierReadable, ProviderMeta, ReadableProvider},
+        base::{ProviderMeta, ReadableProvider},
         common_macros::{
-            impl_async_override_data, impl_notifier_context_common, impl_provider_common,
+            impl_async_override_data, impl_notifier_context_common, impl_notifier_provider_ext,
+            impl_provider_common,
         },
         functional::Comparator,
         override_provider::ProviderOverride,
+        selector::ContainerBorrow,
     },
     reference::provider_ref::Ref,
 };
@@ -31,7 +33,7 @@ pub trait StreamNotifier: Send + Sync + 'static + Sized {
 
 /// Context passed to `StreamNotifier` action methods.
 pub struct StreamNotifierContext<'a, N: StreamNotifier> {
-    container: &'a mut ProviderContainer,
+    container: ContainerBorrow<'a>,
     provider: &'static StreamNotifierProvider<N>,
 }
 
@@ -139,10 +141,6 @@ impl<N: StreamNotifier> StreamNotifierProvider<N> {
         }
     }
 
-    pub const fn logic(&self) -> &N {
-        &self.notifier
-    }
-
     pub fn override_with_stream<F>(&'static self, mut stream_factory: F) -> ProviderOverride
     where
         F: FnMut(&mut Ref<'_>) -> BoxStream<Result<N::Data, N::Error>> + 'static,
@@ -164,6 +162,10 @@ impl_async_override_data!(
     data = N::Data,
     error = N::Error
 );
+impl_notifier_provider_ext!(
+    StreamNotifierProvider<N: StreamNotifier>,
+    ctx_ty = StreamNotifierContext
+);
 
 impl<N: StreamNotifier> ReadableProvider for StreamNotifierProvider<N> {
     fn create_state(&'static self, ref_: &mut Ref<'_>) -> Result<Self::State, ContainerError> {
@@ -174,13 +176,5 @@ impl<N: StreamNotifier> ReadableProvider for StreamNotifierProvider<N> {
 
     fn should_notify(&'static self, previous: &Self::State, next: &Self::State) -> bool {
         (self.comparator)(previous, next)
-    }
-}
-
-impl<N: StreamNotifier> NotifierReadable for StreamNotifierProvider<N> {
-    type Handle<'a> = N::Handle<'a>;
-
-    fn create_handle<'a>(&'static self, container: &'a mut ProviderContainer) -> Self::Handle<'a> {
-        N::make_handle(StreamNotifierContext::new(container, self))
     }
 }

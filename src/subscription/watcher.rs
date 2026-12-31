@@ -60,6 +60,7 @@ impl<T> AsyncWatcher<T> {
     }
 
     /// Returns a `Future` that resolves the next time the watched provider changes.
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> NextValue<'_, T> {
         NextValue { watcher: self }
     }

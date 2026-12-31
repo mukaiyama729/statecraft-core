@@ -3,13 +3,15 @@ use core::future::Future;
 
 use crate::{
     async_support::{async_value::AsyncValue, stream::BoxFuture},
-    container::provider_container::{ContainerError, ProviderContainer},
+    container::provider_container::ContainerError,
     provider::{
-        base::{NotifierReadable, ProviderMeta, ReadableProvider},
+        base::{ProviderMeta, ReadableProvider},
         common_macros::{
-            impl_async_override_data, impl_notifier_context_common, impl_provider_common,
+            impl_async_override_data, impl_notifier_context_common, impl_notifier_provider_ext,
+            impl_provider_common,
         },
         functional::Comparator,
+        selector::ContainerBorrow,
     },
     reference::provider_ref::Ref,
 };
@@ -27,7 +29,7 @@ pub trait AsyncNotifier: Send + Sync + 'static + Sized {
 
 /// Context passed to `AsyncNotifier` action methods.
 pub struct AsyncNotifierContext<'a, N: AsyncNotifier> {
-    container: &'a mut ProviderContainer,
+    container: ContainerBorrow<'a>,
     provider: &'static AsyncNotifierProvider<N>,
 }
 
@@ -112,10 +114,6 @@ impl<N: AsyncNotifier> AsyncNotifierProvider<N> {
             comparator,
         }
     }
-
-    pub const fn logic(&self) -> &N {
-        &self.notifier
-    }
 }
 
 impl_provider_common!(
@@ -127,6 +125,10 @@ impl_async_override_data!(
     data = N::Data,
     error = N::Error
 );
+impl_notifier_provider_ext!(
+    AsyncNotifierProvider<N: AsyncNotifier>,
+    ctx_ty = AsyncNotifierContext
+);
 
 impl<N: AsyncNotifier> ReadableProvider for AsyncNotifierProvider<N> {
     fn create_state(&'static self, ref_: &mut Ref<'_>) -> Result<Self::State, ContainerError> {
@@ -137,13 +139,5 @@ impl<N: AsyncNotifier> ReadableProvider for AsyncNotifierProvider<N> {
 
     fn should_notify(&'static self, previous: &Self::State, next: &Self::State) -> bool {
         (self.comparator)(previous, next)
-    }
-}
-
-impl<N: AsyncNotifier> NotifierReadable for AsyncNotifierProvider<N> {
-    type Handle<'a> = N::Handle<'a>;
-
-    fn create_handle<'a>(&'static self, container: &'a mut ProviderContainer) -> Self::Handle<'a> {
-        N::make_handle(AsyncNotifierContext::new(container, self))
     }
 }

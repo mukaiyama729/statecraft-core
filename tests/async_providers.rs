@@ -114,7 +114,7 @@ fn future_provider_propagates_loading_data_and_error_to_derived_providers() {
     let waker = test_waker();
     let mut cx = Context::from_waker(&waker);
     {
-        let mut resolve_fut = container.resolve(&CALIBRATED_SENSOR);
+        let mut resolve_fut = container.read(CALIBRATED_SENSOR.future());
         assert_eq!(
             Pin::new(&mut resolve_fut).poll(&mut cx),
             Poll::Ready(Err("invalid channel 0"))
@@ -128,13 +128,14 @@ fn gated_future_suspends_drive_once_and_cancels_cleanly_on_invalidate() {
     DROPPED_FUTURES.store(0, Ordering::SeqCst);
     DRIVER_WOKE.store(false, Ordering::SeqCst);
 
-    let gate: Rc<RefCell<GateState<Result<u32, &'static str>>>> = Rc::new(RefCell::new(GateState {
+    type TestGate = Rc<RefCell<GateState<Result<u32, &'static str>>>>;
+    let gate: TestGate = Rc::new(RefCell::new(GateState {
         value: None,
         waker: None,
     }));
 
     std::thread_local! {
-        static TL_GATE: RefCell<Option<Rc<RefCell<GateState<Result<u32, &'static str>>>>>> = const { RefCell::new(None) };
+        static TL_GATE: RefCell<Option<TestGate>> = const { RefCell::new(None) };
     }
     TL_GATE.with(|slot| *slot.borrow_mut() = Some(Rc::clone(&gate)));
 
@@ -233,13 +234,13 @@ fn async_notifier_supports_async_build_reload_and_immediate_mutations() {
     assert_eq!(container.read(&IMU_CALIB), AsyncValue::Data(15));
 
     // Async recalibration transitions Data(15) -> Loading -> Data(30)
-    container.notifier(&IMU_CALIB).recalibrate(20);
+    container.read(IMU_CALIB.notifier()).recalibrate(20);
     assert_eq!(container.read(&IMU_CALIB), AsyncValue::Loading);
     container.step_async();
     assert_eq!(container.read(&IMU_CALIB), AsyncValue::Data(30));
 
     // Out-of-range recalibration transitions to Error
-    container.notifier(&IMU_CALIB).recalibrate(5000);
+    container.read(IMU_CALIB.notifier()).recalibrate(5000);
     container.step_async();
     assert_eq!(
         container.read(&IMU_CALIB),
@@ -247,7 +248,7 @@ fn async_notifier_supports_async_build_reload_and_immediate_mutations() {
     );
 
     // Immediate override via action method
-    container.notifier(&IMU_CALIB).force_offset(0);
+    container.read(IMU_CALIB.notifier()).force_offset(0);
     assert_eq!(container.read(&IMU_CALIB), AsyncValue::Data(0));
 
     assert_eq!(
@@ -357,21 +358,25 @@ fn stream_notifier_combines_continuous_stream_with_imperative_controls() {
     assert_eq!(container.read(&UART_TELEMETRY), AsyncValue::Data(110));
 
     // Imperatively inject a packet.
-    container.notifier(&UART_TELEMETRY).inject_packet(999);
+    container.read(UART_TELEMETRY.notifier()).inject_packet(999);
     assert_eq!(container.read(&UART_TELEMETRY), AsyncValue::Data(999));
 
     // Dynamically switch to a new stream at runtime (`Loading` -> `501` -> `502`).
-    container.notifier(&UART_TELEMETRY).switch_baud_stream(500);
+    container
+        .read(UART_TELEMETRY.notifier())
+        .switch_baud_stream(500);
     assert_eq!(container.read(&UART_TELEMETRY), AsyncValue::Loading);
     assert_eq!(container.active_async_task_count(), 1);
 
     // Pause before stepping: cancels the stream while keeping state as-is!
-    container.notifier(&UART_TELEMETRY).pause();
+    container.read(UART_TELEMETRY.notifier()).pause();
     assert_eq!(container.active_async_task_count(), 0);
     assert_eq!(container.step_async(), 0);
 
     // Switch again and let it run to completion!
-    container.notifier(&UART_TELEMETRY).switch_baud_stream(500);
+    container
+        .read(UART_TELEMETRY.notifier())
+        .switch_baud_stream(500);
     container.step_async();
     assert_eq!(container.read(&UART_TELEMETRY), AsyncValue::Data(502));
 

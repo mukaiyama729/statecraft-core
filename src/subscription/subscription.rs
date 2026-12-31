@@ -1,5 +1,3 @@
-use alloc::rc::{Rc, Weak};
-
 use crate::provider::base::ProviderId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -15,19 +13,19 @@ impl SubscriptionId {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Subscription {
     id: SubscriptionId,
     provider_id: ProviderId,
-    owner: Weak<()>,
+    store_id: usize,
 }
 
 impl Subscription {
-    pub(crate) fn new(id: SubscriptionId, provider_id: ProviderId, owner: Weak<()>) -> Self {
+    pub(crate) const fn new(id: SubscriptionId, provider_id: ProviderId, store_id: usize) -> Self {
         Self {
             id,
             provider_id,
-            owner,
+            store_id,
         }
     }
 
@@ -39,9 +37,7 @@ impl Subscription {
         self.provider_id
     }
 
-    pub(crate) fn belongs_to(&self, owner: &Rc<()>) -> bool {
-        self.owner
-            .upgrade()
-            .map_or(false, |token| Rc::ptr_eq(&token, owner))
+    pub(crate) const fn belongs_to(&self, store_id: usize) -> bool {
+        store_id != 0 && self.store_id == store_id
     }
 }

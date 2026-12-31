@@ -57,7 +57,7 @@ fn riverpod_style_macros_end_to_end() {
 
     assert_eq!(container.read(&MOTOR_WARNING), "OK");
 
-    let applied = container.notifier(&MOTOR).set_target_rpm(4000);
+    let applied = container.read(MOTOR.notifier()).set_target_rpm(4000);
     assert_eq!(applied, 3000);
     assert_eq!(container.read(&MOTOR_WARNING), "HIGH_RPM");
 
@@ -67,7 +67,7 @@ fn riverpod_style_macros_end_to_end() {
         "WARNING: spinning while USB tethered!"
     );
 
-    container.notifier(&MOTOR).emergency_stop();
+    container.read(MOTOR.notifier()).emergency_stop();
     assert_eq!(container.read(&MOTOR_WARNING), "OK");
 
     // `MOTOR_WARNING` has `#[provider(auto_dispose)]`, so unsubscribing disposes it.
@@ -116,7 +116,7 @@ fn async_watcher_wakes_bare_metal_executor_without_holding_container_borrow() {
     assert!(!WOKE_FLAG.load(Ordering::SeqCst));
 
     // Mutate `container` freely while `watcher` exists!
-    container.notifier(&MOTOR).set_target_rpm(1800);
+    container.read(MOTOR.notifier()).set_target_rpm(1800);
     assert!(WOKE_FLAG.load(Ordering::SeqCst));
 
     // Next poll resolves immediately with the updated value.
